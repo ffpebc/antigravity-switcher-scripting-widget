@@ -8,6 +8,7 @@
  */
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
+import crypto from "node:crypto"
 import fs from "node:fs"
 import http from "node:http"
 import os from "node:os"
@@ -228,15 +229,32 @@ async function startCountingProxy(targetPort) {
   assert.deepEqual(p1, {
     primaryUrl: "http://192.168.1.100:8745",
     fallbackUrl: "http://my-laptop.local:8745",
+    discoveryUrl: "",
     authToken: "abc123",
   })
 
+  const pDisc = client.parseConnectionInput(
+    "http://203.0.113.10:8080/ag-switch#token=tok1&discovery=https://example.com/beacon/endpoint.json"
+  )
+  assert.deepEqual(pDisc, {
+    primaryUrl: "http://203.0.113.10:8080/ag-switch",
+    fallbackUrl: "",
+    discoveryUrl: "https://example.com/beacon/endpoint.json",
+    authToken: "tok1",
+  })
+
   const p2 = client.parseConnectionInput(
-    JSON.stringify({ url: "my-laptop.local", fallbackUrl: "192.168.1.100", token: "tok999" })
+    JSON.stringify({
+      url: "my-laptop.local",
+      fallbackUrl: "192.168.1.100",
+      discoveryUrl: "https://example.com/endpoint.json?v=1",
+      token: "tok999",
+    })
   )
   assert.deepEqual(p2, {
     primaryUrl: "http://my-laptop.local:8745",
     fallbackUrl: "http://192.168.1.100:8745",
+    discoveryUrl: "https://example.com/endpoint.json?v=1",
     authToken: "tok999",
   })
 
@@ -247,8 +265,86 @@ async function startCountingProxy(targetPort) {
   assert.deepEqual(pMalformed, {
     primaryUrl: "http://192.168.1.100:8745",
     fallbackUrl: "",
+    discoveryUrl: "",
     authToken: "abc%ZZ",
   })
+
+  // Refresh interval defaults & clamping
+  assert.equal(client.defaultSettings().refreshIntervalMin, 10)
+  assert.equal(
+    client.saveSettings({ ...client.defaultSettings(), refreshIntervalMin: 0 }).refreshIntervalMin,
+    0
+  )
+  assert.equal(
+    client.saveSettings({ ...client.defaultSettings(), refreshIntervalMin: 2 }).refreshIntervalMin,
+    5
+  )
+  assert.equal(
+    client.saveSettings({ ...client.defaultSettings(), refreshIntervalMin: 10 }).refreshIntervalMin,
+    10
+  )
+
+  // Encrypt-then-MAC beacon decryption unit tests (byte-compatible with ag-ip-sync.py)
+  const encryptBeaconForTest = (payloadObj, token) => {
+    const plain = Buffer.from(JSON.stringify(payloadObj), "utf-8")
+    const encKey = crypto.createHash("sha256").update(`ag-beacon-enc:${token}`, "utf-8").digest()
+    const macKey = crypto.createHash("sha256").update(`ag-beacon-mac:${token}`, "utf-8").digest()
+    const nonce = crypto.randomBytes(16)
+    const ks = []
+    let idx = 0
+    while (ks.length < plain.length) {
+      const idxBuf = Buffer.alloc(4)
+      idxBuf.writeUInt32BE(idx, 0)
+      ks.push(...crypto.createHash("sha256").update(Buffer.concat([encKey, nonce, idxBuf])).digest())
+      idx += 1
+    }
+    const ct = Buffer.alloc(plain.length)
+    for (let i = 0; i < plain.length; i += 1) ct[i] = plain[i] ^ ks[i]
+    const mac = crypto
+      .createHmac("sha256", macKey)
+      .update(Buffer.concat([Buffer.from("v1|", "utf-8"), nonce, ct]))
+      .digest()
+    return JSON.stringify({
+      v: 1,
+      nonce: nonce.toString("base64"),
+      ct: ct.toString("base64"),
+      mac: mac.toString("base64"),
+    })
+  }
+
+  const testTok = "super-secret-beacon-token-123"
+  const encEnv = encryptBeaconForTest(
+    { url: "http://203.0.113.42:8080/ag-switch", updatedAt: 1798020000000 },
+    testTok
+  )
+  assert.deepEqual(client.decryptBeaconPayload(encEnv, testTok), {
+    url: "http://203.0.113.42:8080/ag-switch",
+    updatedAt: 1798020000000,
+  })
+  // Wrong token must fail HMAC
+  assert.equal(client.decryptBeaconPayload(encEnv, "wrong-token"), null)
+  // Tampered ciphertext must fail HMAC
+  const parsedEnv = JSON.parse(encEnv)
+  const badCt = Buffer.from(parsedEnv.ct, "base64")
+  badCt[0] ^= 0x01
+  assert.equal(
+    client.decryptBeaconPayload(JSON.stringify({ ...parsedEnv, ct: badCt.toString("base64") }), testTok),
+    null
+  )
+  // GitHub Contents API base64 wrapper must unwrap cleanly
+  const ghWrapped = JSON.stringify({
+    encoding: "base64",
+    content: Buffer.from(encEnv, "utf-8").toString("base64").replace(/(.{16})/g, "$1\n"),
+  })
+  assert.deepEqual(client.decryptBeaconPayload(ghWrapped, testTok), {
+    url: "http://203.0.113.42:8080/ag-switch",
+    updatedAt: 1798020000000,
+  })
+  // Plain unencrypted beacon fallback
+  assert.deepEqual(
+    client.decryptBeaconPayload(JSON.stringify({ url: "https://ag.example.com/ag-switch" }), ""),
+    { url: "https://ag.example.com/ag-switch", updatedAt: null }
+  )
 
   // shouldSkipWidgetAutoSync checks Math.max(lastSyncedAt, lastCheckedAt)
   const t0 = 1_700_000_000_000
@@ -318,14 +414,14 @@ async function startCountingProxy(targetPort) {
       {
         ...client.defaultState(),
         laptopOnline: false,
-        lastActionNote: "Ноут выключен",
+        lastActionNote: "Нет связи",
         lastActionOk: false,
         lastActionAt: t0 - 1000,
       },
       "small",
       t0
     ),
-    "Ноут OFF"
+    "Офлайн"
   )
   assert.equal(
     client.formatActionNoteForWidget(
@@ -375,14 +471,14 @@ async function startCountingProxy(targetPort) {
       {
         ...client.defaultState(),
         laptopOnline: false,
-        lastActionNote: "Настройте подключение к ноуту",
+        lastActionNote: "Настройте подключение",
         lastActionOk: false,
         lastActionAt: t0 - 1000,
       },
       "medium",
       t0
     ),
-    "Настройте ноут"
+    "Настройка"
   )
   // Long medium note stays <= 18 chars so 4x2 top bar never truncates "Antigravity"
   const longMed = client.formatActionNoteForWidget(
@@ -920,9 +1016,48 @@ try {
   assert.equal(rejectedPatch.lastActionOk, false)
   assert.equal(rejectedPatch.accounts.find((a) => a.id === "a2").alias, "НовыйОнлайн")
 
-  // Test I: VPS reverse-proxy HTTP 503 {"ok":false,"offline":true} cleanly marks laptopOnline=false immediately
+  // Test I: Reverse-proxy HTTP 503 {"ok":false,"offline":true} cleanly marks laptopOnline=false
+  // immediately AND NEVER fetches the auto-IP beacon (laptop asleep != IP changed!)
+  // Test J: Unreachable primary IP triggers encrypted auto-IP beacon, updates primaryUrl in Storage,
+  // and completes sync AND switchAccountRemote on the very first tap!
+  const makeEncryptedEnvelope = (url, token) => {
+    const plain = Buffer.from(JSON.stringify({ url, updatedAt: Date.now() }), "utf-8")
+    const encKey = crypto.createHash("sha256").update(`ag-beacon-enc:${token}`, "utf-8").digest()
+    const macKey = crypto.createHash("sha256").update(`ag-beacon-mac:${token}`, "utf-8").digest()
+    const nonce = crypto.randomBytes(16)
+    const ks = []
+    let idx = 0
+    while (ks.length < plain.length) {
+      const idxBuf = Buffer.alloc(4)
+      idxBuf.writeUInt32BE(idx, 0)
+      ks.push(...crypto.createHash("sha256").update(Buffer.concat([encKey, nonce, idxBuf])).digest())
+      idx += 1
+    }
+    const ct = Buffer.alloc(plain.length)
+    for (let i = 0; i < plain.length; i += 1) ct[i] = plain[i] ^ ks[i]
+    const mac = crypto
+      .createHmac("sha256", macKey)
+      .update(Buffer.concat([Buffer.from("v1|", "utf-8"), nonce, ct]))
+      .digest()
+    return JSON.stringify({
+      v: 1,
+      nonce: nonce.toString("base64"),
+      ct: ct.toString("base64"),
+      mac: mac.toString("base64"),
+    })
+  }
+
+  let beaconHits = 0
+  const beaconSrv = http.createServer((_req, res) => {
+    beaconHits += 1
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" })
+    res.end(makeEncryptedEnvelope(proxyA.url, readyInfo.token))
+  })
+  await new Promise((resolve) => beaconSrv.listen(0, "127.0.0.1", resolve))
+  const beaconUrl = `http://127.0.0.1:${beaconSrv.address().port}/endpoint.json`
+
   const vpsOfflineSrv = http.createServer((_req, res) => {
-    const body = JSON.stringify({ ok: false, offline: true, error: "Ноут выключен или недоступен" })
+    const body = JSON.stringify({ ok: false, offline: true, error: "Нет связи (офлайн)" })
     res.writeHead(503, { "Content-Type": "application/json; charset=utf-8" })
     res.end(body)
   })
@@ -933,6 +1068,7 @@ try {
       ...client.loadSettings(),
       primaryUrl: `http://127.0.0.1:${vpsPort}/ag-switch`,
       fallbackUrl: "",
+      discoveryUrl: beaconUrl,
       authToken: readyInfo.token,
     })
     const t0 = Date.now()
@@ -940,13 +1076,43 @@ try {
     assert.equal(vpsOffSync.laptopOnline, false)
     assert.equal(vpsOffSync.antigravityRunning, false)
     assert.equal(vpsOffSync.lastActionOk, false)
-    assert.ok(Date.now() - t0 < 500, "VPS 503 offline detection should be instantaneous")
+    assert.ok(Date.now() - t0 < 500, "Proxy 503 offline detection should be instantaneous")
 
     const vpsOffSwitch = await client.switchAccountRemote("a1")
     assert.equal(vpsOffSwitch.laptopOnline, false)
     assert.equal(vpsOffSwitch.lastActionOk, false)
+    assert.equal(beaconHits, 0, "HTTP 503 from shelf server must NOT trigger auto-IP beacon")
+
+    // Now simulate ISP IP rotation: old primaryUrl hangs (blackhole1), beacon has new proxyA.url
+    client.saveSettings({
+      ...client.loadSettings(),
+      primaryUrl: blackhole1.url,
+      fallbackUrl: "",
+      discoveryUrl: beaconUrl,
+      authToken: readyInfo.token,
+    })
+    const recoveredSync = await client.syncFromLaptop({ force: true, timeoutSec: 0.4 })
+    assert.equal(recoveredSync.laptopOnline, true, "Auto-IP beacon must recover sync on first tap")
+    assert.equal(client.loadSettings().primaryUrl, proxyA.url, "New IP must persist into settings")
+    assert.equal(beaconHits, 1)
+
+    // Repeat failover on a direct switch tap (no sync first!)
+    client.saveSettings({
+      ...client.loadSettings(),
+      primaryUrl: blackhole1.url,
+      fallbackUrl: "",
+      discoveryUrl: beaconUrl,
+      authToken: readyInfo.token,
+    })
+    const recoveredSwitch = await client.switchAccountRemote("a1")
+    assert.equal(recoveredSwitch.laptopOnline, true, "Auto-IP beacon must recover switch on first tap")
+    assert.equal(recoveredSwitch.lastActionOk, true)
+    assert.equal(recoveredSwitch.activeAccountId, "a1")
+    assert.equal(client.loadSettings().primaryUrl, proxyA.url)
+    assert.equal(beaconHits, 2)
   } finally {
     await new Promise((resolve) => vpsOfflineSrv.close(resolve))
+    await new Promise((resolve) => beaconSrv.close(resolve))
   }
 
   console.log("ALL E2E WIDGET CLIENT TESTS PASSED!")

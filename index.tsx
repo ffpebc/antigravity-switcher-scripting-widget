@@ -29,6 +29,7 @@ import {
   loadSettings,
   loadState,
   normalizeBaseUrl,
+  normalizeDiscoveryUrl,
   parseConnectionInput,
   patchAccountMeta,
   quotaColor,
@@ -58,12 +59,12 @@ function LaptopStatusCard({
       ? "#34C759"
       : "#FF3B30"
   const title = !configured
-    ? "Ноут не подключён"
+    ? "Подключение не настроено"
     : state.laptopOnline
       ? state.antigravityRunning
-        ? `Ноут в сети • Antigravity запущен`
-        : `Ноут в сети • Antigravity закрыт`
-      : "Ноут выключен или недоступен"
+        ? "Онлайн • Antigravity запущен"
+        : "Онлайн • Antigravity закрыт"
+      : "Нет связи (офлайн)"
 
   const subtitleParts: string[] = []
   if (state.hostname) subtitleParts.push(state.hostname)
@@ -85,7 +86,7 @@ function LaptopStatusCard({
         <Text font="caption" foregroundStyle="secondaryLabel">
           {subtitleParts.length > 0
             ? subtitleParts.join(" • ")
-            : "Вставьте строку подключения с ноута ниже"}
+            : "Вставьте строку подключения ниже"}
         </Text>
       </VStack>
       <Spacer />
@@ -104,6 +105,7 @@ function SwitcherManagerPage() {
   const [pairInput, setPairInput] = useState<string>("")
   const [draftPrimaryUrl, setDraftPrimaryUrl] = useState<string>(settings.primaryUrl)
   const [draftFallbackUrl, setDraftFallbackUrl] = useState<string>(settings.fallbackUrl)
+  const [draftDiscoveryUrl, setDraftDiscoveryUrl] = useState<string>(settings.discoveryUrl)
   const [draftAuthToken, setDraftAuthToken] = useState<string>(settings.authToken)
 
   // Add-account inline form
@@ -120,12 +122,14 @@ function SwitcherManagerPage() {
   const hasPendingConnectionEdits =
     draftPrimaryUrl !== settings.primaryUrl ||
     draftFallbackUrl !== settings.fallbackUrl ||
+    draftDiscoveryUrl !== settings.discoveryUrl ||
     draftAuthToken !== settings.authToken
 
   const effectiveConfigured = isConfigured({
     ...settings,
     primaryUrl: draftPrimaryUrl,
     fallbackUrl: draftFallbackUrl,
+    discoveryUrl: draftDiscoveryUrl,
   })
 
   function updateSettings(patch: Partial<SwitcherSettings>) {
@@ -141,6 +145,9 @@ function SwitcherManagerPage() {
     if (draftFallbackUrl.trim() && !normalizeBaseUrl(draftFallbackUrl)) {
       return "Некорректный резервный адрес. Пример: http://my-laptop.local:8745"
     }
+    if (draftDiscoveryUrl.trim() && !normalizeDiscoveryUrl(draftDiscoveryUrl)) {
+      return "Некорректный URL авто-IP маяка. Нужен https://..."
+    }
     return null
   }
 
@@ -154,11 +161,13 @@ function SwitcherManagerPage() {
       ...settings,
       primaryUrl: draftPrimaryUrl,
       fallbackUrl: draftFallbackUrl,
+      discoveryUrl: draftDiscoveryUrl,
       authToken: draftAuthToken,
     })
     setSettings(next)
     setDraftPrimaryUrl(next.primaryUrl)
     setDraftFallbackUrl(next.fallbackUrl)
+    setDraftDiscoveryUrl(next.discoveryUrl)
     setDraftAuthToken(next.authToken)
     Widget.reloadAll()
     return next
@@ -185,6 +194,11 @@ function SwitcherManagerPage() {
     try {
       const next = await task()
       setState(next)
+      const latestSettings = loadSettings()
+      if (latestSettings.primaryUrl !== settings.primaryUrl) {
+        setSettings(latestSettings)
+        setDraftPrimaryUrl(latestSettings.primaryUrl)
+      }
       Widget.reloadAll()
       setStatusMessage(next.lastActionNote || "Готово")
       return next
@@ -204,7 +218,7 @@ function SwitcherManagerPage() {
       setStatusMessage("Настройки подключения очищены")
       return
     }
-    await runBusy("Сохранено. Проверяем связь с ноутом...", () =>
+    await runBusy("Сохранено. Проверяем подключение...", () =>
       syncFromLaptop({ force: true, timeoutSec: 2.5 })
     )
   }
@@ -212,21 +226,23 @@ function SwitcherManagerPage() {
   async function handleApplyPairing() {
     const parsed = parseConnectionInput(pairInput)
     if (!parsed) {
-      setStatusMessage("Не удалось распознать строку. Пример: http://192.168.1.100:8745#token=...")
+      setStatusMessage("Не удалось распознать строку. Пример: http://IP:8080/ag-switch#token=...")
       return
     }
     const nextSettings = saveSettings({
       ...settings,
       primaryUrl: parsed.primaryUrl || settings.primaryUrl,
       fallbackUrl: parsed.fallbackUrl || settings.fallbackUrl,
+      discoveryUrl: parsed.discoveryUrl || settings.discoveryUrl,
       authToken: parsed.authToken || settings.authToken,
     })
     setSettings(nextSettings)
     setDraftPrimaryUrl(nextSettings.primaryUrl)
     setDraftFallbackUrl(nextSettings.fallbackUrl)
+    setDraftDiscoveryUrl(nextSettings.discoveryUrl)
     setDraftAuthToken(nextSettings.authToken)
     setPairInput("")
-    await runBusy("Подключаемся к ноуту...", () =>
+    await runBusy("Подключаемся...", () =>
       syncFromLaptop({ force: true, timeoutSec: 2.5 })
     )
   }
@@ -315,16 +331,16 @@ function SwitcherManagerPage() {
           ),
         }}
       >
-        {/* Section 1: Laptop status & quick actions */}
+        {/* Section 1: Status & quick actions */}
         <Section
-          header={<Text>Состояние ноута</Text>}
+          header={<Text>Статус</Text>}
           footer={
             statusMessage ? (
               <Text>{statusMessage}</Text>
             ) : (
               <Text>
                 На виджете нажатие на любой неактивный аккаунт сразу переключает
-                Antigravity на ноуте (если ноут включён).
+                Antigravity.
               </Text>
             )
           }
@@ -332,12 +348,12 @@ function SwitcherManagerPage() {
           <LaptopStatusCard state={state} settings={settings} />
 
           <Button
-            title={busy ? "Выполняется..." : "Синхронизировать с ноутом"}
+            title={busy ? "Выполняется..." : "Обновить данные"}
             systemImage="arrow.clockwise"
             disabled={busy}
             action={() => {
               if (!ensureConnectionCommitted()) return
-              runBusy("Синхронизация с ноутом...", () =>
+              runBusy("Синхронизация...", () =>
                 syncFromLaptop({ force: true, timeoutSec: 2.5 })
               )
             }}
@@ -368,7 +384,7 @@ function SwitcherManagerPage() {
         >
           {state.accounts.length === 0 ? (
             <Text font="footnote" foregroundStyle="secondaryLabel">
-              Аккаунты ещё не загружены. Подключите ноут ниже (аккаунты из
+              Аккаунты ещё не загружены. Настройте подключение ниже (аккаунты из
               Antigravity Tools подтянутся автоматически) или добавьте вручную.
             </Text>
           ) : (
@@ -401,7 +417,7 @@ function SwitcherManagerPage() {
                       </HStack>
                       <Text font="caption" foregroundStyle="secondaryLabel">
                         {`${acc.maskedEmail}${
-                          !acc.hasCredentials ? " • нет токена на ноуте" : ""
+                          !acc.hasCredentials ? " • нет токена" : ""
                         }`}
                       </Text>
                     </VStack>
@@ -553,20 +569,19 @@ function SwitcherManagerPage() {
           header={<Text>Добавить аккаунт</Text>}
           footer={
             <Text>
-              Если аккаунты уже добавлены в Antigravity Tools на ноуте, они
-              подтягиваются сами — здесь можно задать им удобное имя, захватить
-              текущую сессию Antigravity или добавить новый аккаунт по Refresh
-              Token.
+              Аккаунты из Antigravity Tools подтягиваются автоматически — здесь
+              можно задать им удобное имя, захватить текущую сессию Antigravity
+              или добавить новый аккаунт по Refresh Token.
             </Text>
           }
         >
           <Button
-            title="Захватить текущий аккаунт с ноута"
+            title="Захватить текущий аккаунт"
             systemImage="person.crop.circle.badge.plus"
             disabled={busy || !effectiveConfigured}
             action={() => {
               if (!ensureConnectionCommitted()) return
-              runBusy("Захватываем текущую сессию с ноута...", () =>
+              runBusy("Захватываем текущую сессию...", () =>
                 captureCurrentAccountRemote(newAlias || undefined, newAccent)
               )
             }}
@@ -623,20 +638,20 @@ function SwitcherManagerPage() {
           />
         </Section>
 
-        {/* Section 4: Laptop connection */}
+        {/* Section 4: Connection */}
         <Section
-          header={<Text>Подключение к ноуту</Text>}
+          header={<Text>Подключение</Text>}
           footer={
             <Text>
-              Запустите на ноуте install_service.sh (или ag_switcher_cli.py pair)
-              и вставьте выданную строку сюда. Адрес и токен хранятся только
-              локально на вашем iPhone.
+              Выполните ag-switcher pair и вставьте выданную строку сюда. Если
+              указан авто-IP маяк, виджет сам подхватит новый IP при его смене.
+              Адрес и токен хранятся только на вашем iPhone.
             </Text>
           }
         >
           <TextField
             title="Быстрая настройка"
-            prompt="Вставьте http://IP:8745#token=..."
+            prompt="Вставьте http://IP:8080/ag-switch#token=..."
             value={pairInput}
             onChanged={(val) => setPairInput(val)}
           />
@@ -662,8 +677,14 @@ function SwitcherManagerPage() {
             onChanged={(val) => setDraftFallbackUrl(val)}
           />
           <TextField
+            title="Авто-IP маяк (опц.)"
+            prompt="https://.../endpoint.json"
+            value={draftDiscoveryUrl}
+            onChanged={(val) => setDraftDiscoveryUrl(val)}
+          />
+          <TextField
             title="Токен доступа"
-            prompt="Токен из ag_switcher_cli.py pair"
+            prompt="Токен из ag-switcher pair"
             value={draftAuthToken}
             onChanged={(val) => setDraftAuthToken(val)}
           />
@@ -727,6 +748,19 @@ function SwitcherManagerPage() {
             value={settings.showEmail}
             onChanged={(val) => updateSettings({ showEmail: val })}
           />
+          <Picker
+            title="Автообновление виджета"
+            pickerStyle="menu"
+            value={String(settings.refreshIntervalMin)}
+            onChanged={(val: string) =>
+              updateSettings({ refreshIntervalMin: Number(val) })
+            }
+          >
+            <Text tag="10">Каждые ~10 мин</Text>
+            <Text tag="15">Каждые ~15 мин</Text>
+            <Text tag="30">Каждые ~30 мин</Text>
+            <Text tag="0">Только вручную</Text>
+          </Picker>
 
           <Button
             title="Превью 2×2 (systemSmall)"

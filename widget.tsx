@@ -82,20 +82,20 @@ function getLaptopBadge(
   if (!state.laptopOnline) {
     return {
       shortText: "OFF",
-      mediumText: "Ноут OFF",
+      mediumText: "Офлайн",
       dotColor: "#FF7A7A",
     }
   }
   if (state.antigravityRunning) {
     return {
       shortText: "AG ON",
-      mediumText: "Ноут • AG",
+      mediumText: "AG Live",
       dotColor: "#7CF2C2",
     }
   }
   return {
     shortText: "ON",
-    mediumText: "Ноут ON",
+    mediumText: "Онлайн",
     dotColor: "#7CC4FF",
   }
 }
@@ -146,28 +146,43 @@ function DualQuotaInline({
   compact: boolean
 }) {
   const { fiveHour, weekly, fallback } = getQuotaWindows(account)
-  const labelFont = compact ? 8.5 : 9.5
-  const valueFont = compact ? 9.5 : 11
+  const labelFont = compact ? 8.5 : 9
+  const valueFont = compact ? 9.5 : 10.5
 
   if (fiveHour === null && weekly === null) {
     if (fallback === null) return null
     return (
-      <Text
-        font={valueFont}
-        fontWeight="bold"
-        monospacedDigit
-        foregroundStyle={quotaColor(fallback)}
-        lineLimit={1}
+      <HStack
+        alignment="center"
+        spacing={0}
+        frame={
+          compact
+            ? { maxWidth: "infinity", alignment: "leading" }
+            : { width: 46, alignment: "trailing" }
+        }
       >
-        {`${fallback}%`}
-      </Text>
+        <Text
+          font={valueFont}
+          fontWeight="bold"
+          monospacedDigit
+          foregroundStyle={quotaColor(fallback)}
+          lineLimit={1}
+        >
+          {`${fallback}%`}
+        </Text>
+      </HStack>
     )
   }
 
+  const hasBoth = fiveHour !== null && weekly !== null
+  const outerFrame = compact
+    ? { maxWidth: "infinity", alignment: "leading" }
+    : { width: hasBoth ? 102 : 52, alignment: "trailing" }
+
   return (
-    <HStack alignment="center" spacing={compact ? 3 : 4}>
+    <HStack alignment="center" spacing={compact ? 3 : 3} frame={outerFrame}>
       {fiveHour !== null ? (
-        <HStack alignment="center" spacing={2}>
+        <HStack alignment="center" spacing={1.5}>
           <Text
             font={labelFont}
             fontWeight="semibold"
@@ -188,7 +203,7 @@ function DualQuotaInline({
         </HStack>
       ) : null}
 
-      {fiveHour !== null && weekly !== null ? (
+      {hasBoth ? (
         <Text
           font={labelFont}
           foregroundStyle="rgba(255, 255, 255, 0.30)"
@@ -199,7 +214,7 @@ function DualQuotaInline({
       ) : null}
 
       {weekly !== null ? (
-        <HStack alignment="center" spacing={2}>
+        <HStack alignment="center" spacing={1.5}>
           <Text
             font={labelFont}
             fontWeight="semibold"
@@ -432,7 +447,7 @@ function SmallSwitcherWidget({
               foregroundStyle="rgba(255, 255, 255, 0.92)"
               lineLimit={2}
             >
-              {configured ? "Нет аккаунтов" : "Подключите ноут"}
+              {configured ? "Нет аккаунтов" : "Нет подключения"}
             </Text>
             <Text
               font={10}
@@ -485,8 +500,8 @@ function MediumAccountRow({
     <Button intent={intent} buttonStyle="plain">
       <HStack
         alignment="center"
-        spacing={7}
-        padding={{ horizontal: 10, vertical: 5 }}
+        spacing={5}
+        padding={{ horizontal: 9, vertical: 5 }}
         frame={{ maxWidth: "infinity", maxHeight: "infinity", alignment: "leading" }}
         background={
           <RoundedRectangle
@@ -540,7 +555,11 @@ function MediumAccountRow({
           />
         )}
 
-        <VStack alignment="leading" spacing={1}>
+        <VStack
+          alignment="leading"
+          spacing={1}
+          frame={{ maxWidth: "infinity", alignment: "leading" }}
+        >
           <Text
             font={12}
             fontWeight={isActive ? "bold" : "semibold"}
@@ -564,13 +583,11 @@ function MediumAccountRow({
           ) : null}
         </VStack>
 
-        <Spacer minLength={4} />
-
         {hasQuota ? <DualQuotaInline account={account} compact={false} /> : null}
 
         <HStack
           alignment="center"
-          padding={{ horizontal: 7, vertical: 3 }}
+          frame={{ width: 56, height: 20 }}
           background={
             <Capsule
               fill={
@@ -602,7 +619,7 @@ function MediumAccountRow({
             {isActive
               ? "Активен"
               : !account.hasCredentials
-                ? "Нет токена"
+                ? "Токен!"
                 : "Выбрать"}
           </Text>
         </HStack>
@@ -890,7 +907,7 @@ function MediumSwitcherWidget({
               fontWeight="bold"
               foregroundStyle="rgba(255, 255, 255, 0.94)"
             >
-              {configured ? "Аккаунты пока не добавлены" : "Подключите ноут за 10 секунд"}
+              {configured ? "Аккаунты пока не добавлены" : "Настройте подключение"}
             </Text>
             <Text
               font={11}
@@ -899,7 +916,7 @@ function MediumSwitcherWidget({
             >
               {configured
                 ? "Откройте AntigravitySwitcher в Scripting, чтобы добавить или синхронизировать аккаунты."
-                : "Откройте скрипт AntigravitySwitcher в Scripting и вставьте строку подключения с ноута."}
+                : "Откройте скрипт AntigravitySwitcher в Scripting и вставьте строку подключения."}
             </Text>
           </VStack>
         ) : useGrid ? (
@@ -972,10 +989,16 @@ async function run() {
       <MediumSwitcherWidget state={state} settings={settings} />
     )
 
-  Widget.present(element, {
-    policy: "after",
-    date: new Date(Date.now() + 15 * 60 * 1000),
-  })
+  if (settings.refreshIntervalMin > 0) {
+    Widget.present(element, {
+      policy: "after",
+      date: new Date(Date.now() + settings.refreshIntervalMin * 60 * 1000),
+    })
+  } else {
+    Widget.present(element, {
+      policy: "never",
+    })
+  }
 }
 
 run()

@@ -7,6 +7,7 @@ set -euo pipefail
 
 SSH_HOST=""
 PUBLIC_URL=""
+DISCOVERY_URL=""
 REMOTE_PORT="18745"
 LOCAL_PORT=""
 SERVICE_DIR="${HOME}/.config/systemd/user"
@@ -24,6 +25,10 @@ while [[ $# -gt 0 ]]; do
       PUBLIC_URL="${2:?Требуется --public-url}"
       shift 2
       ;;
+    --discovery-url)
+      DISCOVERY_URL="${2:?Требуется --discovery-url}"
+      shift 2
+      ;;
     --remote-port)
       REMOTE_PORT="${2:?Требуется --remote-port}"
       shift 2
@@ -33,7 +38,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h|--help)
-      echo "Использование: bash daemon/install_vps_tunnel.sh --ssh-host <alias> --public-url <https://domain/ag-switch> [--remote-port 18745] [--local-port 8745]"
+      echo "Использование: bash daemon/install_vps_tunnel.sh --ssh-host <alias> --public-url <http(s)://host/ag-switch> [--discovery-url <https://.../endpoint.json>] [--remote-port 18745] [--local-port 8745]"
       exit 0
       ;;
     *)
@@ -64,13 +69,16 @@ if [[ -z "${LOCAL_PORT}" ]]; then
   LOCAL_PORT="$(python3 -c 'import json, pathlib; print(json.loads(pathlib.Path("'"${CONFIG_FILE}"'").read_text()).get("port", 8745))')"
 fi
 
-# Save public_url into config.json (0600) so `ag-switcher pair` outputs the HTTPS URL
-python3 - "${CONFIG_FILE}" "${PUBLIC_URL}" <<'PY'
+# Save public_url (and optional discovery_url) into config.json (0600) so `ag-switcher pair` outputs them
+python3 - "${CONFIG_FILE}" "${PUBLIC_URL}" "${DISCOVERY_URL}" <<'PY'
 import json, os, pathlib, sys
 cfg_path = pathlib.Path(sys.argv[1])
 public_url = sys.argv[2]
+discovery_url = sys.argv[3].strip()
 data = json.loads(cfg_path.read_text(encoding="utf-8"))
 data["public_url"] = public_url
+if discovery_url:
+    data["discovery_url"] = discovery_url
 tmp = cfg_path.with_suffix(".json.tmp")
 tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 os.chmod(tmp, 0o600)

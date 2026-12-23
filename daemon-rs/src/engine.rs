@@ -1982,6 +1982,14 @@ impl AccountSwitcherEngine {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_default();
+        let discovery_url = self
+            .config
+            .get("discovery_url")
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_default();
         let ips = detect_lan_ips();
         let mdns_url = format!("http://{host_name}.local:{port}");
         let ip_urls: Vec<String> = ips.iter().map(|ip| format!("http://{ip}:{port}")).collect();
@@ -2003,6 +2011,12 @@ impl AccountSwitcherEngine {
         if !fallback.is_empty() {
             pair_url.push_str(&format!("&fallback={}", percent_encode(&fallback, ":/")));
         }
+        if !discovery_url.is_empty() {
+            pair_url.push_str(&format!(
+                "&discovery={}",
+                percent_encode(&discovery_url, ":/")
+            ));
+        }
 
         Json::object([
             ("hostname", Json::Str(host_name)),
@@ -2014,6 +2028,14 @@ impl AccountSwitcherEngine {
                     Json::Null
                 } else {
                     Json::Str(public_url)
+                },
+            ),
+            (
+                "discoveryUrl",
+                if discovery_url.is_empty() {
+                    Json::Null
+                } else {
+                    Json::Str(discovery_url)
                 },
             ),
             ("mdnsUrl", Json::Str(mdns_url)),

@@ -35,11 +35,13 @@ export interface SwitcherAccount {
 export interface SwitcherSettings {
   primaryUrl: string
   fallbackUrl: string
+  discoveryUrl: string
   authToken: string
   switchMode: SwitchMode
   theme: WidgetTheme
   showQuota: boolean
   showEmail: boolean
+  refreshIntervalMin: number
 }
 
 export interface SwitcherState {
@@ -62,6 +64,7 @@ export interface SwitcherState {
 export interface ParsedConnection {
   primaryUrl: string
   fallbackUrl: string
+  discoveryUrl: string
   authToken: string
 }
 
@@ -77,9 +80,13 @@ export interface PendingOfflineAccountSync {
 const SETTINGS_KEY = "ag_switcher_settings_v1"
 const STATE_KEY = "ag_switcher_state_v1"
 const PENDING_SYNC_KEY = "ag_switcher_pending_sync_v1"
+const DISCOVERY_COOLDOWN_KEY = "ag_switcher_discovery_ts_v1"
 const DEFAULT_PORT = 8745
 const DEFAULT_PROBE_TIMEOUT_SEC = 1.5
 const DEFAULT_READ_TIMEOUT_SEC = 1.8
+const DEFAULT_DISCOVERY_TIMEOUT_SEC = 2.5
+const DISCOVERY_COOLDOWN_MS = 15 * 1000
+export const DEFAULT_REFRESH_INTERVAL_MIN = 10
 export const RECENT_CHECK_WINDOW_MS = 8000
 export const RECENT_ACTION_WINDOW_MS = 18 * 1000
 
@@ -110,11 +117,13 @@ export function defaultSettings(): SwitcherSettings {
   return {
     primaryUrl: "",
     fallbackUrl: "",
+    discoveryUrl: "",
     authToken: "",
     switchMode: "hot",
     theme: "glass",
     showQuota: true,
     showEmail: false,
+    refreshIntervalMin: DEFAULT_REFRESH_INTERVAL_MIN,
   }
 }
 
@@ -197,6 +206,30 @@ export function normalizeBaseUrl(raw: string): string {
   return `${scheme}://${normalizedHostPort}${pathPart}`
 }
 
+export function normalizeDiscoveryUrl(raw: string): string {
+  let value = (raw || "").trim()
+  if (!value) return ""
+  const hashIdx = value.indexOf("#")
+  if (hashIdx >= 0) value = value.slice(0, hashIdx).trim()
+  if (!value || /\s/.test(value)) return ""
+  const match = value.match(/^(https?):\/\/([^/\s?#]+)(.*)$/i)
+  if (!match) return ""
+  const scheme = match[1].toLowerCase()
+  const hostPort = match[2]
+  const rest = match[3] || ""
+  if (!hostPort || hostPort === "." || hostPort === ".." || hostPort === "[]") return ""
+  return `${scheme}://${hostPort}${rest}`
+}
+
+function normalizeRefreshInterval(raw: unknown): number {
+  if (raw === 0 || raw === "0") return 0
+  const n = typeof raw === "number" ? raw : Number(raw)
+  if (!Number.isFinite(n) || n < 0) return DEFAULT_REFRESH_INTERVAL_MIN
+  const rounded = Math.round(n)
+  if (rounded === 0) return 0
+  return Math.max(5, Math.min(1440, rounded))
+}
+
 function safeDecodeURIComponent(value: string): string {
   try {
     return decodeURIComponent(value)
@@ -235,14 +268,17 @@ export function parseConnectionInput(raw: string): ParsedConnection | null {
         primaryUrl?: string
         fallback?: string
         fallbackUrl?: string
+        discovery?: string
+        discoveryUrl?: string
         token?: string
         authToken?: string
       }
       const primaryUrl = normalizeBaseUrl(obj.primaryUrl || obj.url || "")
       const fallbackUrl = normalizeBaseUrl(obj.fallbackUrl || obj.fallback || "")
+      const discoveryUrl = normalizeDiscoveryUrl(obj.discoveryUrl || obj.discovery || "")
       const authToken = (obj.authToken || obj.token || "").trim()
-      if (!primaryUrl && !authToken) return null
-      return { primaryUrl, fallbackUrl, authToken }
+      if (!primaryUrl && !authToken && !discoveryUrl) return null
+      return { primaryUrl, fallbackUrl, discoveryUrl, authToken }
     } catch {
       return null
     }
@@ -265,10 +301,11 @@ export function parseConnectionInput(raw: string): ParsedConnection | null {
   const params = fragment ? parseFragmentParams(fragment) : {}
   const primaryUrl = normalizeBaseUrl(basePart)
   const fallbackUrl = normalizeBaseUrl(params.fallback || params.fallbackUrl || "")
+  const discoveryUrl = normalizeDiscoveryUrl(params.discovery || params.discoveryUrl || "")
   const authToken = (params.token || params.authToken || "").trim()
 
-  if (!primaryUrl && !authToken) return null
-  return { primaryUrl, fallbackUrl, authToken }
+  if (!primaryUrl && !authToken && !discoveryUrl) return null
+  return { primaryUrl, fallbackUrl, discoveryUrl, authToken }
 }
 
 export function loadSettings(): SwitcherSettings {
@@ -279,6 +316,7 @@ export function loadSettings(): SwitcherSettings {
     ...(raw ?? {}),
     primaryUrl: normalizeBaseUrl(raw?.primaryUrl ?? ""),
     fallbackUrl: normalizeBaseUrl(raw?.fallbackUrl ?? ""),
+    discoveryUrl: normalizeDiscoveryUrl(raw?.discoveryUrl ?? ""),
     authToken: (raw?.authToken ?? "").trim(),
     switchMode: raw?.switchMode === "credentials_only" ? "credentials_only" : "hot",
     theme:
@@ -287,6 +325,10 @@ export function loadSettings(): SwitcherSettings {
         : "glass",
     showQuota: raw?.showQuota !== undefined ? Boolean(raw.showQuota) : true,
     showEmail: Boolean(raw?.showEmail),
+    refreshIntervalMin:
+      raw?.refreshIntervalMin !== undefined
+        ? normalizeRefreshInterval(raw.refreshIntervalMin)
+        : DEFAULT_REFRESH_INTERVAL_MIN,
   }
 }
 
@@ -295,7 +337,9 @@ export function saveSettings(settings: SwitcherSettings): SwitcherSettings {
     ...settings,
     primaryUrl: normalizeBaseUrl(settings.primaryUrl),
     fallbackUrl: normalizeBaseUrl(settings.fallbackUrl),
+    discoveryUrl: normalizeDiscoveryUrl(settings.discoveryUrl),
     authToken: settings.authToken.trim(),
+    refreshIntervalMin: normalizeRefreshInterval(settings.refreshIntervalMin),
   }
   Storage.set(SETTINGS_KEY, clean)
   return clean
@@ -418,7 +462,322 @@ export function getCandidateUrls(settings: SwitcherSettings): string[] {
 }
 
 export function isConfigured(settings: SwitcherSettings): boolean {
-  return getCandidateUrls(settings).length > 0
+  return (
+    getCandidateUrls(settings).length > 0 ||
+    Boolean(normalizeDiscoveryUrl(settings.discoveryUrl))
+  )
+}
+
+// --- Pure-TS SHA-256 / HMAC-SHA256 / Encrypt-then-MAC Beacon Decryption ---
+// Self-contained (zero reliance on crypto.subtle / TextEncoder / atob in iOS JSC).
+
+const SHA256_K = [
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]
+
+function utf8ToBytes(str: string): Uint8Array {
+  const out: number[] = []
+  for (let i = 0; i < str.length; i += 1) {
+    let cp = str.charCodeAt(i)
+    if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < str.length) {
+      const next = str.charCodeAt(i + 1)
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        cp = ((cp - 0xd800) << 10) + (next - 0xdc00) + 0x10000
+        i += 1
+      }
+    }
+    if (cp < 0x80) {
+      out.push(cp)
+    } else if (cp < 0x800) {
+      out.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f))
+    } else if (cp < 0x10000) {
+      out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f))
+    } else {
+      out.push(
+        0xf0 | (cp >> 18),
+        0x80 | ((cp >> 12) & 0x3f),
+        0x80 | ((cp >> 6) & 0x3f),
+        0x80 | (cp & 0x3f)
+      )
+    }
+  }
+  return new Uint8Array(out)
+}
+
+function bytesToUtf8(bytes: Uint8Array): string {
+  let out = ""
+  let i = 0
+  while (i < bytes.length) {
+    const b0 = bytes[i]
+    if (b0 < 0x80) {
+      out += String.fromCharCode(b0)
+      i += 1
+    } else if ((b0 & 0xe0) === 0xc0 && i + 1 < bytes.length) {
+      const cp = ((b0 & 0x1f) << 6) | (bytes[i + 1] & 0x3f)
+      out += String.fromCharCode(cp)
+      i += 2
+    } else if ((b0 & 0xf0) === 0xe0 && i + 2 < bytes.length) {
+      const cp = ((b0 & 0x0f) << 12) | ((bytes[i + 1] & 0x3f) << 6) | (bytes[i + 2] & 0x3f)
+      out += String.fromCharCode(cp)
+      i += 3
+    } else if ((b0 & 0xf8) === 0xf0 && i + 3 < bytes.length) {
+      const cp =
+        ((b0 & 0x07) << 18) |
+        ((bytes[i + 1] & 0x3f) << 12) |
+        ((bytes[i + 2] & 0x3f) << 6) |
+        (bytes[i + 3] & 0x3f)
+      const adj = cp - 0x10000
+      out += String.fromCharCode(0xd800 + (adj >> 10), 0xdc00 + (adj & 0x3ff))
+      i += 4
+    } else {
+      out += "\ufffd"
+      i += 1
+    }
+  }
+  return out
+}
+
+const B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+function base64ToBytes(raw: string): Uint8Array | null {
+  const clean = (raw || "").replace(/[\r\n\t ]+/g, "").replace(/-/g, "+").replace(/_/g, "/")
+  if (!clean) return new Uint8Array(0)
+  const padded = clean.length % 4 === 0 ? clean : clean + "=".repeat(4 - (clean.length % 4))
+  const out: number[] = []
+  for (let i = 0; i < padded.length; i += 4) {
+    const c0 = B64_ALPHABET.indexOf(padded[i])
+    const c1 = B64_ALPHABET.indexOf(padded[i + 1])
+    const c2 = padded[i + 2] === "=" ? -2 : B64_ALPHABET.indexOf(padded[i + 2])
+    const c3 = padded[i + 3] === "=" ? -2 : B64_ALPHABET.indexOf(padded[i + 3])
+    if (c0 < 0 || c1 < 0 || c2 === -1 || c3 === -1) return null
+    const n = (c0 << 18) | (c1 << 12) | ((c2 >= 0 ? c2 : 0) << 6) | (c3 >= 0 ? c3 : 0)
+    out.push((n >>> 16) & 0xff)
+    if (c2 >= 0) out.push((n >>> 8) & 0xff)
+    if (c3 >= 0) out.push(n & 0xff)
+  }
+  return new Uint8Array(out)
+}
+
+function sha256Bytes(data: Uint8Array): Uint8Array {
+  const bitLenHi = Math.floor(data.length / 0x20000000)
+  const bitLenLo = (data.length << 3) >>> 0
+  const paddedLen = Math.ceil((data.length + 9) / 64) * 64
+  const buf = new Uint8Array(paddedLen)
+  buf.set(data, 0)
+  buf[data.length] = 0x80
+  buf[paddedLen - 8] = (bitLenHi >>> 24) & 0xff
+  buf[paddedLen - 7] = (bitLenHi >>> 16) & 0xff
+  buf[paddedLen - 6] = (bitLenHi >>> 8) & 0xff
+  buf[paddedLen - 5] = bitLenHi & 0xff
+  buf[paddedLen - 4] = (bitLenLo >>> 24) & 0xff
+  buf[paddedLen - 3] = (bitLenLo >>> 16) & 0xff
+  buf[paddedLen - 2] = (bitLenLo >>> 8) & 0xff
+  buf[paddedLen - 1] = bitLenLo & 0xff
+
+  let h0 = 0x6a09e667
+  let h1 = 0xbb67ae85
+  let h2 = 0x3c6ef372
+  let h3 = 0xa54ff53a
+  let h4 = 0x510e527f
+  let h5 = 0x9b05688c
+  let h6 = 0x1f83d9ab
+  let h7 = 0x5be0cd19
+
+  const w = new Uint32Array(64)
+  for (let off = 0; off < paddedLen; off += 64) {
+    for (let i = 0; i < 16; i += 1) {
+      const p = off + i * 4
+      w[i] = ((buf[p] << 24) | (buf[p + 1] << 16) | (buf[p + 2] << 8) | buf[p + 3]) >>> 0
+    }
+    for (let i = 16; i < 64; i += 1) {
+      const s0 =
+        (((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^
+          ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^
+          (w[i - 15] >>> 3)) >>>
+        0
+      const s1 =
+        (((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^
+          ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^
+          (w[i - 2] >>> 10)) >>>
+        0
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0
+    }
+
+    let a = h0
+    let b = h1
+    let c = h2
+    let d = h3
+    let e = h4
+    let f = h5
+    let g = h6
+    let h = h7
+
+    for (let i = 0; i < 64; i += 1) {
+      const S1 = (((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7))) >>> 0
+      const ch = ((e & f) ^ (~e & g)) >>> 0
+      const t1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0
+      const S0 = (((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10))) >>> 0
+      const maj = ((a & b) ^ (a & c) ^ (b & c)) >>> 0
+      const t2 = (S0 + maj) >>> 0
+
+      h = g
+      g = f
+      f = e
+      e = (d + t1) >>> 0
+      d = c
+      c = b
+      b = a
+      a = (t1 + t2) >>> 0
+    }
+
+    h0 = (h0 + a) >>> 0
+    h1 = (h1 + b) >>> 0
+    h2 = (h2 + c) >>> 0
+    h3 = (h3 + d) >>> 0
+    h4 = (h4 + e) >>> 0
+    h5 = (h5 + f) >>> 0
+    h6 = (h6 + g) >>> 0
+    h7 = (h7 + h) >>> 0
+  }
+
+  const out = new Uint8Array(32)
+  const hs = [h0, h1, h2, h3, h4, h5, h6, h7]
+  for (let i = 0; i < 8; i += 1) {
+    out[i * 4] = (hs[i] >>> 24) & 0xff
+    out[i * 4 + 1] = (hs[i] >>> 16) & 0xff
+    out[i * 4 + 2] = (hs[i] >>> 8) & 0xff
+    out[i * 4 + 3] = hs[i] & 0xff
+  }
+  return out
+}
+
+function hmacSha256Bytes(key: Uint8Array, msg: Uint8Array): Uint8Array {
+  const k = key.length > 64 ? sha256Bytes(key) : key
+  const ipad = new Uint8Array(64 + msg.length)
+  const opad = new Uint8Array(64 + 32)
+  for (let i = 0; i < 64; i += 1) {
+    const kb = i < k.length ? k[i] : 0
+    ipad[i] = kb ^ 0x36
+    opad[i] = kb ^ 0x5c
+  }
+  ipad.set(msg, 64)
+  const inner = sha256Bytes(ipad)
+  opad.set(inner, 64)
+  return sha256Bytes(opad)
+}
+
+function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false
+  let diff = 0
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a[i] ^ b[i]
+  }
+  return diff === 0
+}
+
+export function decryptBeaconPayload(
+  rawText: string,
+  authToken: string
+): { url: string; updatedAt: number | null } | null {
+  let obj: Record<string, unknown>
+  try {
+    const parsed = JSON.parse(rawText)
+    if (!parsed || typeof parsed !== "object") return null
+    obj = parsed as Record<string, unknown>
+  } catch {
+    return null
+  }
+
+  // Unwrap GitHub Contents API response (`{ encoding: "base64", content: "..." }`)
+  if (obj.encoding === "base64" && typeof obj.content === "string") {
+    const decoded = base64ToBytes(obj.content)
+    if (!decoded) return null
+    try {
+      const innerParsed = JSON.parse(bytesToUtf8(decoded))
+      if (!innerParsed || typeof innerParsed !== "object") return null
+      obj = innerParsed as Record<string, unknown>
+    } catch {
+      return null
+    }
+  }
+
+  // Encrypted Encrypt-then-MAC envelope (`v === 1`)
+  if (
+    obj.v === 1 &&
+    typeof obj.nonce === "string" &&
+    typeof obj.ct === "string" &&
+    typeof obj.mac === "string"
+  ) {
+    const token = (authToken || "").trim()
+    if (!token) return null
+    const nonce = base64ToBytes(obj.nonce)
+    const ct = base64ToBytes(obj.ct)
+    const mac = base64ToBytes(obj.mac)
+    if (!nonce || nonce.length !== 16 || !ct || ct.length === 0 || !mac || mac.length !== 32) {
+      return null
+    }
+
+    const macKey = sha256Bytes(utf8ToBytes(`ag-beacon-mac:${token}`))
+    const prefix = utf8ToBytes("v1|")
+    const macInput = new Uint8Array(prefix.length + nonce.length + ct.length)
+    macInput.set(prefix, 0)
+    macInput.set(nonce, prefix.length)
+    macInput.set(ct, prefix.length + nonce.length)
+    const expectedMac = hmacSha256Bytes(macKey, macInput)
+    if (!constantTimeEqual(mac, expectedMac)) {
+      return null
+    }
+
+    const encKey = sha256Bytes(utf8ToBytes(`ag-beacon-enc:${token}`))
+    const plain = new Uint8Array(ct.length)
+    const blockInput = new Uint8Array(encKey.length + nonce.length + 4)
+    blockInput.set(encKey, 0)
+    blockInput.set(nonce, encKey.length)
+    let offset = 0
+    let blockIdx = 0
+    while (offset < ct.length) {
+      blockInput[encKey.length + nonce.length] = (blockIdx >>> 24) & 0xff
+      blockInput[encKey.length + nonce.length + 1] = (blockIdx >>> 16) & 0xff
+      blockInput[encKey.length + nonce.length + 2] = (blockIdx >>> 8) & 0xff
+      blockInput[encKey.length + nonce.length + 3] = blockIdx & 0xff
+      const ks = sha256Bytes(blockInput)
+      for (let j = 0; j < ks.length && offset < ct.length; j += 1, offset += 1) {
+        plain[offset] = ct[offset] ^ ks[j]
+      }
+      blockIdx += 1
+    }
+
+    try {
+      const inner = JSON.parse(bytesToUtf8(plain)) as { url?: string; updatedAt?: number }
+      const url = normalizeBaseUrl(inner?.url || "")
+      if (!url) return null
+      return {
+        url,
+        updatedAt: typeof inner?.updatedAt === "number" ? inner.updatedAt : null,
+      }
+    } catch {
+      return null
+    }
+  }
+
+  // Plain unencrypted JSON fallback (`{"url":"..."}`) for private/self-hosted beacons
+  if (typeof obj.url === "string") {
+    const url = normalizeBaseUrl(obj.url)
+    if (!url) return null
+    return {
+      url,
+      updatedAt: typeof obj.updatedAt === "number" ? obj.updatedAt : null,
+    }
+  }
+
+  return null
 }
 
 export function shouldSkipWidgetAutoSync(
@@ -448,7 +807,7 @@ export function formatActionNoteForWidget(
 
   if (size === "medium") {
     if (isUnconfigured) {
-      return "Настройте ноут"
+      return "Настройка"
     }
     if (lower.includes("нет сохранённых токенов")) {
       return "Нет токена"
@@ -464,6 +823,15 @@ export function formatActionNoteForWidget(
     }
     if (lower.includes("сохранено локально")) {
       return "Сохранено локально"
+    }
+    if (
+      !state.laptopOnline &&
+      (lower.includes("выключен") ||
+        lower.includes("недоступен") ||
+        lower.includes("нет связи") ||
+        lower.includes("офлайн"))
+    ) {
+      return "Офлайн"
     }
     if (note.length > 18) {
       return `${note.slice(0, 17)}…`
@@ -482,8 +850,14 @@ export function formatActionNoteForWidget(
     if (lower.includes("аккаунт не найден")) {
       return "Не найден"
     }
-    if (!state.laptopOnline || lower.includes("выключен") || lower.includes("недоступен")) {
-      return "Ноут OFF"
+    if (
+      !state.laptopOnline ||
+      lower.includes("выключен") ||
+      lower.includes("недоступен") ||
+      lower.includes("нет связи") ||
+      lower.includes("офлайн")
+    ) {
+      return "Офлайн"
     }
     if (note.length > 12) {
       return `${note.slice(0, 11)}…`
@@ -693,7 +1067,7 @@ async function fetchDaemonOnce<T extends { ok?: boolean; error?: string }>(
           ok: false,
           status: res.status,
           offline: true,
-          error: parsed?.error || "Ноут выключен",
+          error: parsed?.error || "Нет связи",
           latencyMs,
           baseUrl,
         }
@@ -722,7 +1096,7 @@ async function fetchDaemonOnce<T extends { ok?: boolean; error?: string }>(
       return {
         ok: false,
         offline: true,
-        error: "Ноут выключен",
+        error: "Нет связи",
         latencyMs: null,
         baseUrl,
       }
@@ -746,7 +1120,7 @@ async function fetchDaemonOnce<T extends { ok?: boolean; error?: string }>(
       resolve({
         ok: false,
         offline: true,
-        error: "Ноут выключен",
+        error: "Нет связи",
         latencyMs: null,
         baseUrl,
       })
@@ -792,7 +1166,7 @@ function raceFirstOutcome<T>(
               lastFailure || {
                 ok: false,
                 offline: true,
-                error: "Ноут выключен",
+                error: "Нет связи",
                 latencyMs: null,
                 baseUrl: "",
               }
@@ -801,6 +1175,98 @@ function raceFirstOutcome<T>(
       })
     }
   })
+}
+
+function isUnreachableNetworkFailure(outcome: {
+  ok: boolean
+  offline?: boolean
+  status?: number
+}): boolean {
+  // True transport/IP-change failure only; HTTP 503 from shelf server (laptop asleep) MUST NOT hit beacon.
+  return !outcome.ok && Boolean(outcome.offline) && outcome.status === undefined
+}
+
+export async function discoverUpdatedPrimaryUrl(
+  settings: SwitcherSettings,
+  options?: { force?: boolean; timeoutSec?: number }
+): Promise<{ ok: boolean; changed: boolean; url?: string; settings: SwitcherSettings }> {
+  const discoveryUrl = normalizeDiscoveryUrl(settings.discoveryUrl)
+  if (!discoveryUrl) {
+    return { ok: false, changed: false, settings }
+  }
+
+  const now = Date.now()
+  const currentPrimary = normalizeBaseUrl(settings.primaryUrl)
+  if (!options?.force && currentPrimary) {
+    const lastAttempt = Storage.get<number>(DISCOVERY_COOLDOWN_KEY) || 0
+    if (lastAttempt > 0 && now - lastAttempt >= 0 && now - lastAttempt < DISCOVERY_COOLDOWN_MS) {
+      return { ok: false, changed: false, settings }
+    }
+  }
+
+  const sep = discoveryUrl.includes("?") ? "&" : "?"
+  const fetchUrl = `${discoveryUrl}${sep}t=${now}`
+  const timeoutSec = options?.timeoutSec ?? DEFAULT_DISCOVERY_TIMEOUT_SEC
+
+  const fetchText = async (): Promise<string | null> => {
+    try {
+      const res = await fetch(fetchUrl, {
+        method: "GET",
+        headers: { Accept: "application/json, text/plain" },
+        timeout: timeoutSec,
+      } as RequestInit)
+      if (!res.ok) return null
+      return await res.text()
+    } catch {
+      return null
+    }
+  }
+
+  const globalTimer = globalThis as unknown as {
+    setTimeout?: (cb: () => void, ms: number) => unknown
+    clearTimeout?: (id: unknown) => void
+  }
+  let rawText: string | null = null
+  if (typeof globalTimer.setTimeout === "function") {
+    let timerId: unknown = null
+    const p = fetchText()
+    const guard = new Promise<string | null>((resolve) => {
+      timerId = globalTimer.setTimeout!(() => resolve(null), Math.ceil(timeoutSec * 1000) + 400)
+    })
+    p.catch(() => {})
+    try {
+      rawText = await Promise.race([p, guard])
+    } finally {
+      if (timerId !== null && typeof globalTimer.clearTimeout === "function") {
+        globalTimer.clearTimeout(timerId)
+      }
+    }
+  } else {
+    rawText = await fetchText()
+  }
+
+  if (!rawText) {
+    Storage.set(DISCOVERY_COOLDOWN_KEY, now)
+    return { ok: false, changed: false, settings }
+  }
+
+  const decrypted = decryptBeaconPayload(rawText, settings.authToken)
+  if (!decrypted || !decrypted.url) {
+    Storage.set(DISCOVERY_COOLDOWN_KEY, now)
+    return { ok: false, changed: false, settings }
+  }
+
+  if (decrypted.url !== currentPrimary) {
+    const updated = saveSettings({
+      ...settings,
+      primaryUrl: decrypted.url,
+    })
+    Storage.remove(DISCOVERY_COOLDOWN_KEY)
+    return { ok: true, changed: true, url: decrypted.url, settings: updated }
+  }
+
+  Storage.set(DISCOVERY_COOLDOWN_KEY, now)
+  return { ok: true, changed: false, url: decrypted.url, settings }
 }
 
 async function probeLiveBaseUrl(
@@ -827,17 +1293,44 @@ async function probeLiveBaseUrl(
 
 async function resolveLiveBaseUrl(
   settings: SwitcherSettings,
-  probeTimeoutSec: number = DEFAULT_PROBE_TIMEOUT_SEC
+  probeTimeoutSec: number = DEFAULT_PROBE_TIMEOUT_SEC,
+  forceDiscovery: boolean = false
 ): Promise<{ ok: boolean; baseUrl?: string; error?: string }> {
-  const candidates = getCandidateUrls(settings)
+  let effectiveSettings = settings
+  let candidates = getCandidateUrls(effectiveSettings)
+  const hasDiscovery = Boolean(normalizeDiscoveryUrl(effectiveSettings.discoveryUrl))
+
   if (candidates.length === 0) {
-    return { ok: false, error: "Укажите адрес ноута в настройках скрипта" }
+    if (!hasDiscovery) {
+      return { ok: false, error: "Укажите адрес в настройках" }
+    }
+    const bootstrapped = await discoverUpdatedPrimaryUrl(effectiveSettings, { force: true })
+    if (!bootstrapped.url) {
+      return { ok: false, error: "Нет связи" }
+    }
+    effectiveSettings = bootstrapped.settings
+    candidates = [bootstrapped.url]
   }
+
   const probe = await probeLiveBaseUrl(candidates, probeTimeoutSec)
-  if (!probe.ok || !probe.baseUrl) {
-    return { ok: false, error: "Ноут выключен" }
+  if (probe.ok && probe.baseUrl) {
+    return { ok: true, baseUrl: probe.baseUrl }
   }
-  return { ok: true, baseUrl: probe.baseUrl }
+
+  if (hasDiscovery && isUnreachableNetworkFailure(probe)) {
+    const discovered = await discoverUpdatedPrimaryUrl(effectiveSettings, {
+      force: forceDiscovery,
+    })
+    if (discovered.changed && discovered.url) {
+      const retryProbe = await probeLiveBaseUrl([discovered.url], probeTimeoutSec)
+      if (retryProbe.ok && retryProbe.baseUrl) {
+        return { ok: true, baseUrl: retryProbe.baseUrl }
+      }
+      return { ok: false, error: retryProbe.error || "Нет связи" }
+    }
+  }
+
+  return { ok: false, error: probe.error || "Нет связи" }
 }
 
 async function requestDaemon<T extends { ok?: boolean; error?: string }>(
@@ -849,18 +1342,31 @@ async function requestDaemon<T extends { ok?: boolean; error?: string }>(
     timeoutSec?: number
     probeTimeoutSec?: number
     baseUrlOverride?: string
+    forceDiscovery?: boolean
     validateData?: (data: T) => boolean
   }
 ): Promise<RequestResult<T>> {
-  const candidates = options?.baseUrlOverride
+  let effectiveSettings = settings
+  const hasDiscovery = Boolean(normalizeDiscoveryUrl(effectiveSettings.discoveryUrl))
+  let candidates = options?.baseUrlOverride
     ? [options.baseUrlOverride]
-    : getCandidateUrls(settings)
+    : getCandidateUrls(effectiveSettings)
+
   if (candidates.length === 0) {
-    return {
-      ok: false,
-      offline: true,
-      error: "Укажите адрес ноута в настройках скрипта",
-      latencyMs: null,
+    if (!options?.baseUrlOverride && hasDiscovery) {
+      const bootstrapped = await discoverUpdatedPrimaryUrl(effectiveSettings, { force: true })
+      if (bootstrapped.url) {
+        effectiveSettings = bootstrapped.settings
+        candidates = [bootstrapped.url]
+      }
+    }
+    if (candidates.length === 0) {
+      return {
+        ok: false,
+        offline: true,
+        error: hasDiscovery ? "Нет связи" : "Укажите адрес в настройках",
+        latencyMs: null,
+      }
     }
   }
 
@@ -869,9 +1375,9 @@ async function requestDaemon<T extends { ok?: boolean; error?: string }>(
   const headers: Record<string, string> = {
     Accept: "application/json",
   }
-  if (settings.authToken) {
-    headers["X-Auth-Token"] = settings.authToken
-    headers["Authorization"] = `Bearer ${settings.authToken}`
+  if (effectiveSettings.authToken) {
+    headers["X-Auth-Token"] = effectiveSettings.authToken
+    headers["Authorization"] = `Bearer ${effectiveSettings.authToken}`
   }
   let bodyStr: string | undefined
   if (options?.body !== undefined) {
@@ -879,25 +1385,37 @@ async function requestDaemon<T extends { ok?: boolean; error?: string }>(
     bodyStr = JSON.stringify(options.body)
   }
 
-  // Parallel racing for idempotent GET requests (fast failover & fast offline detection)
+  // Parallel racing for idempotent GET requests (fast failover + auto-IP beacon recovery)
   if (method === "GET") {
-    const tasks = candidates.map((baseUrl) =>
-      fetchDaemonOnce<T>(baseUrl, path, {
-        method,
-        headers,
-        timeoutSec,
-        enforceJsTimeout: true,
+    const runGet = async (urls: string[]): Promise<SingleFetchOutcome<T>> => {
+      const tasks = urls.map((baseUrl) =>
+        fetchDaemonOnce<T>(baseUrl, path, {
+          method,
+          headers,
+          timeoutSec,
+          enforceJsTimeout: true,
+        })
+      )
+      const isValidOutcome = (o: SingleFetchOutcome<T>): boolean =>
+        o.ok && (!options?.validateData || Boolean(o.data && options.validateData(o.data)))
+      return tasks.length === 1 ? await tasks[0] : await raceFirstOutcome(tasks, isValidOutcome)
+    }
+
+    let outcome = await runGet(candidates)
+    if (!options?.baseUrlOverride && hasDiscovery && isUnreachableNetworkFailure(outcome)) {
+      const discovered = await discoverUpdatedPrimaryUrl(effectiveSettings, {
+        force: options?.forceDiscovery,
       })
-    )
-    const isValidOutcome = (o: SingleFetchOutcome<T>): boolean =>
-      o.ok && (!options?.validateData || Boolean(o.data && options.validateData(o.data)))
-    const outcome =
-      tasks.length === 1 ? await tasks[0] : await raceFirstOutcome(tasks, isValidOutcome)
+      if (discovered.changed && discovered.url) {
+        outcome = await runGet([discovered.url])
+      }
+    }
+
     if (outcome.ok && options?.validateData && (!outcome.data || !options.validateData(outcome.data))) {
       return {
         ok: false,
         offline: true,
-        error: "Ноут выключен",
+        error: "Нет связи",
         latencyMs: null,
         baseUrl: outcome.baseUrl,
       }
@@ -914,7 +1432,7 @@ async function requestDaemon<T extends { ok?: boolean; error?: string }>(
   }
 
   // Two-phase flow for mutating requests:
-  // 1) Parallel short-timeout GET /health probe across candidates (verifying service === "ag-switcher")
+  // 1) Short-timeout GET /health probe (+ auto-IP recovery on unreachable network failure)
   // 2) Single POST/PATCH/DELETE to the winning live daemon URL (never duplicated)
   let targetBaseUrl = options?.baseUrlOverride || ""
   if (!targetBaseUrl) {
@@ -922,16 +1440,20 @@ async function requestDaemon<T extends { ok?: boolean; error?: string }>(
       options?.probeTimeoutSec ?? DEFAULT_PROBE_TIMEOUT_SEC,
       timeoutSec
     )
-    const probe = await probeLiveBaseUrl(candidates, probeTimeout)
-    if (!probe.ok || !probe.baseUrl) {
+    const live = await resolveLiveBaseUrl(
+      effectiveSettings,
+      probeTimeout,
+      Boolean(options?.forceDiscovery)
+    )
+    if (!live.ok || !live.baseUrl) {
       return {
         ok: false,
         offline: true,
-        error: "Ноут выключен",
+        error: live.error || "Нет связи",
         latencyMs: null,
       }
     }
-    targetBaseUrl = probe.baseUrl
+    targetBaseUrl = live.baseUrl
   }
 
   const outcome = await fetchDaemonOnce<T>(targetBaseUrl, path, {
@@ -1136,7 +1658,7 @@ export async function syncFromLaptop(options?: {
       laptopOnline: false,
       antigravityRunning: false,
       lastCheckedAt: now,
-      lastActionNote: "Настройте подключение к ноуту",
+      lastActionNote: "Настройте подключение",
       lastActionOk: false,
       lastActionAt: options?.force ? now : prev.lastActionAt,
     }
@@ -1147,6 +1669,7 @@ export async function syncFromLaptop(options?: {
   const res = await requestDaemon<DaemonApiState>(settings, "/api/state", {
     method: "GET",
     timeoutSec: options?.timeoutSec ?? DEFAULT_READ_TIMEOUT_SEC,
+    forceDiscovery: Boolean(options?.force),
     validateData: (data) => Array.isArray(data.accounts),
   })
 
@@ -1159,7 +1682,7 @@ export async function syncFromLaptop(options?: {
       antigravityRunning: res.offline ? false : prev.antigravityRunning,
       lastCheckedAt: now,
       latencyMs: res.latencyMs,
-      lastActionNote: shouldRecordNote ? res.error || "Ноут выключен" : prev.lastActionNote,
+      lastActionNote: shouldRecordNote ? res.error || "Нет связи" : prev.lastActionNote,
       lastActionOk: shouldRecordNote ? false : prev.lastActionOk,
       lastActionAt: shouldRecordNote ? now : prev.lastActionAt,
     }
@@ -1203,7 +1726,7 @@ export async function switchAccountRemote(accountId: string): Promise<SwitcherSt
       antigravityRunning: false,
       lastCheckedAt: now,
       latencyMs: null,
-      lastActionNote: live.error || "Ноут выключен",
+      lastActionNote: live.error || "Нет связи",
       lastActionOk: false,
       lastActionAt: now,
     }
@@ -1236,7 +1759,7 @@ export async function switchAccountRemote(accountId: string): Promise<SwitcherSt
       antigravityRunning: res.offline ? false : prevForMerge.antigravityRunning,
       lastCheckedAt: now,
       latencyMs: res.latencyMs,
-      lastActionNote: res.error || "Ноут выключен",
+      lastActionNote: res.error || "Нет связи",
       lastActionOk: false,
       lastActionAt: now,
     }
@@ -1271,7 +1794,7 @@ export async function cycleAccountRemote(): Promise<SwitcherState> {
       antigravityRunning: false,
       lastCheckedAt: now,
       latencyMs: null,
-      lastActionNote: live.error || "Ноут выключен",
+      lastActionNote: live.error || "Нет связи",
       lastActionOk: false,
       lastActionAt: now,
     }
@@ -1300,7 +1823,7 @@ export async function cycleAccountRemote(): Promise<SwitcherState> {
       antigravityRunning: res.offline ? false : prevForMerge.antigravityRunning,
       lastCheckedAt: now,
       latencyMs: res.latencyMs,
-      lastActionNote: res.error || "Ноут выключен",
+      lastActionNote: res.error || "Нет связи",
       lastActionOk: false,
       lastActionAt: now,
     }
@@ -1478,7 +2001,7 @@ export async function addOrUpdateAccount(input: {
     antigravityRunning: isConfigured(settings) ? false : prev.antigravityRunning,
     lastCheckedAt: isConfigured(settings) ? now : prev.lastCheckedAt,
     lastActionNote: isConfigured(settings)
-      ? `Сохранено локально (ноут оффлайн): ${alias}`
+      ? `Сохранено локально (офлайн): ${alias}`
       : `Добавлено локально: ${alias}`,
     lastActionOk: true,
     lastActionAt: now,
@@ -1565,7 +2088,7 @@ export async function patchAccountMeta(
       laptopOnline: false,
       antigravityRunning: false,
       lastCheckedAt: offNow,
-      lastActionNote: "Сохранено локально (ноут оффлайн)",
+      lastActionNote: "Сохранено локально (офлайн)",
       lastActionOk: true,
       lastActionAt: offNow,
     }
@@ -1652,7 +2175,7 @@ export async function reorderAccounts(orderedIds: string[]): Promise<SwitcherSta
       laptopOnline: false,
       antigravityRunning: false,
       lastCheckedAt: offNow,
-      lastActionNote: "Порядок изменён локально (ноут оффлайн)",
+      lastActionNote: "Порядок изменён локально (офлайн)",
       lastActionOk: true,
       lastActionAt: offNow,
     }
@@ -1729,7 +2252,7 @@ export async function deleteAccount(accountId: string): Promise<SwitcherState> {
     lastCheckedAt: now,
     latencyMs: res.latencyMs,
     lastActionNote: res.offline
-      ? "Ноут выключен — удаление доступно в сети"
+      ? "Офлайн — удаление доступно в сети"
       : res.error || "Не удалось удалить аккаунт",
     lastActionOk: false,
     lastActionAt: now,
@@ -1760,7 +2283,7 @@ export async function restoreToolsAccounts(): Promise<SwitcherState> {
     laptopOnline: !res.offline,
     antigravityRunning: res.offline ? false : prev.antigravityRunning,
     lastCheckedAt: now,
-    lastActionNote: res.error || "Ноут выключен",
+    lastActionNote: res.error || "Нет связи",
     lastActionOk: false,
     lastActionAt: now,
   }

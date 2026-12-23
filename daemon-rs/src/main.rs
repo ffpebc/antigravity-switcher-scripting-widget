@@ -34,6 +34,7 @@ fn cmd_pair(engine: &AccountSwitcherEngine) {
     let info = engine.pairing_info();
     let pair_url = info.get_str("pairUrl").unwrap_or("");
     let public_url = info.get_str("publicUrl");
+    let discovery_url = info.get_str("discoveryUrl");
     let mdns_url = info.get_str("mdnsUrl").unwrap_or("");
     let port = info.get_i64("port").unwrap_or(8745);
     let token = info.get_str("token").unwrap_or("");
@@ -48,7 +49,10 @@ fn cmd_pair(engine: &AccountSwitcherEngine) {
     println!("{pair_url}");
     println!();
     if let Some(pub_url) = public_url {
-        println!("HTTPS адрес:  {pub_url}");
+        println!("Публ. адрес:  {pub_url}");
+    }
+    if let Some(disc_url) = discovery_url {
+        println!("Авто-IP:      {disc_url}");
     }
     println!("mDNS адрес:   {mdns_url}");
     if !ip_urls.is_empty() {
@@ -961,6 +965,52 @@ mod tests {
         assert!(summary.get_i64("fiveHourResetAt").unwrap() > 0);
         assert!(summary.get_i64("weeklyResetAt").unwrap() > 0);
         assert_eq!(summary.get_i64("claudePercent"), Some(100));
+    }
+
+    #[test]
+    fn pairing_info_includes_public_and_discovery_url() {
+        let root = std::env::temp_dir().join(format!("ag-switcher-rs-pair-{}", random_hex(6)));
+        let paths = DaemonPaths {
+            config_dir: root.join("cfg"),
+            antigravity_tools_dir: root.join("tools"),
+            antigravity_config_dir: root.join("agcfg"),
+            gemini_dir: root.join("gemini"),
+        };
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(
+            paths.config_file(),
+            r#"{
+              "port": 8745,
+              "auth_token": "test-token-1234567890abcd",
+              "public_url": "http://203.0.113.10:8080/ag-switch/",
+              "discovery_url": "https://example.com/beacon/endpoint.json"
+            }"#,
+        )
+        .unwrap();
+        let engine = AccountSwitcherEngine::with_backends(
+            paths,
+            Box::new(MockKeyring::new()),
+            Box::new(MockProcess {
+                desktop: Arc::new(Mutex::new(vec![])),
+                ls: Arc::new(Mutex::new(vec![])),
+                clobber_keyring: None,
+            }),
+        )
+        .unwrap();
+        let info = engine.pairing_info();
+        assert_eq!(
+            info.get_str("publicUrl"),
+            Some("http://203.0.113.10:8080/ag-switch")
+        );
+        assert_eq!(
+            info.get_str("discoveryUrl"),
+            Some("https://example.com/beacon/endpoint.json")
+        );
+        assert_eq!(
+            info.get_str("pairUrl"),
+            Some("http://203.0.113.10:8080/ag-switch#token=test-token-1234567890abcd&discovery=https://example.com/beacon/endpoint.json")
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
