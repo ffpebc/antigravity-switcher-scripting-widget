@@ -609,6 +609,51 @@ class SwitcherDaemonTestCase(unittest.TestCase):
         self.assertEqual(s, 200)
         self.assertEqual(data["accounts"], [])
 
+    def test_summarize_quota_extracts_5h_and_weekly_windows(self) -> None:
+        raw = {
+            "subscription_tier": "PRO",
+            "last_updated": 1798018606,
+            "quota_groups": [
+                {
+                    "display_name": "Gemini Models",
+                    "buckets": [
+                        {
+                            "bucket_id": "gemini-weekly",
+                            "window": "weekly",
+                            "remaining_fraction": 0.8784885,
+                            "reset_time": "2026-12-29T12:28:42Z",
+                        },
+                        {
+                            "bucket_id": "gemini-5h",
+                            "window": "5h",
+                            "remaining_fraction": 0.5360269,
+                            "reset_time": "2026-12-23T13:35:57Z",
+                        },
+                    ],
+                },
+                {
+                    "display_name": "Gemini 4 Argon",
+                    "buckets": [
+                        {
+                            "bucket_id": "gemini-argon-wtu-weekly",
+                            "window": "weekly",
+                            "remaining_fraction": 1.0,
+                            "reset_time": "",
+                        }
+                    ],
+                },
+            ],
+            "models": [
+                {"name": "gemini-4-neon-medium", "percentage": 54, "reset_time": "2026-12-23T13:35:57Z"},
+            ],
+        }
+        summary = daemon.summarize_quota(raw)
+        self.assertIsNotNone(summary)
+        self.assertEqual(summary["fiveHourPercent"], 54)
+        self.assertEqual(summary["weeklyPercent"], 88)
+        self.assertIsNotNone(summary["fiveHourResetAt"])
+        self.assertIsNotNone(summary["weeklyResetAt"])
+
     def test_timestamp_normalization_handles_seconds_ms_and_zero(self) -> None:
         self.assertEqual(daemon.format_rfc3339_from_epoch(0), "2020-01-01T00:00:00Z")
         self.assertEqual(daemon.format_rfc3339_from_epoch(1800000000), "2027-01-15T08:00:00Z")

@@ -438,6 +438,34 @@ async function startCountingProxy(targetPort) {
   assert.equal(smallPicked[0].id, "a5")
   assert.equal(smallPicked[1].id, "a1")
   assert.equal(smallPicked[2].id, "a2")
+
+  // getQuotaWindows splits 5h and weekly cleanly and falls back when absent
+  const qwDual = client.getQuotaWindows({
+    ...fakeState.accounts[0],
+    quota: {
+      geminiPercent: 0,
+      claudePercent: 100,
+      minPercent: 0,
+      fiveHourPercent: 0,
+      weeklyPercent: 32,
+      resetAt: null,
+      tier: "PRO",
+      updatedAt: null,
+    },
+  })
+  assert.deepEqual(qwDual, { fiveHour: 0, weekly: 32, fallback: null })
+  const qwFallback = client.getQuotaWindows({
+    ...fakeState.accounts[0],
+    quota: {
+      geminiPercent: 64,
+      claudePercent: 100,
+      minPercent: 64,
+      resetAt: null,
+      tier: "PRO",
+      updatedAt: null,
+    },
+  })
+  assert.deepEqual(qwFallback, { fiveHour: null, weekly: null, fallback: 64 })
 }
 
 // 3. Spin up an isolated live daemon with mocked keyring & process backend

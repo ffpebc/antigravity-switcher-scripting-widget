@@ -24,7 +24,7 @@ import {
   cycleAccountRemote,
   deleteAccount,
   formatClockTime,
-  getPrimaryQuotaPercent,
+  getQuotaWindows,
   isConfigured,
   loadSettings,
   loadState,
@@ -373,7 +373,7 @@ function SwitcherManagerPage() {
             </Text>
           ) : (
             state.accounts.map((acc, index) => {
-              const pct = getPrimaryQuotaPercent(acc)
+              const qw = getQuotaWindows(acc)
               const isEditing = editingId === acc.id
               return (
                 <VStack key={acc.id} alignment="leading" spacing={8}>
@@ -408,14 +408,37 @@ function SwitcherManagerPage() {
 
                     <Spacer />
 
-                    {pct !== null ? (
+                    {qw.fiveHour !== null || qw.weekly !== null ? (
+                      <VStack alignment="trailing" spacing={1}>
+                        {qw.fiveHour !== null ? (
+                          <Text
+                            font="caption"
+                            fontWeight="bold"
+                            monospacedDigit
+                            foregroundStyle={quotaColor(qw.fiveHour)}
+                          >
+                            {`5ч ${qw.fiveHour}%`}
+                          </Text>
+                        ) : null}
+                        {qw.weekly !== null ? (
+                          <Text
+                            font="caption"
+                            fontWeight="bold"
+                            monospacedDigit
+                            foregroundStyle={quotaColor(qw.weekly)}
+                          >
+                            {`7д ${qw.weekly}%`}
+                          </Text>
+                        ) : null}
+                      </VStack>
+                    ) : qw.fallback !== null ? (
                       <Text
                         font="subheadline"
                         fontWeight="bold"
                         monospacedDigit
-                        foregroundStyle={quotaColor(pct)}
+                        foregroundStyle={quotaColor(qw.fallback)}
                       >
-                        {`${pct}%`}
+                        {`${qw.fallback}%`}
                       </Text>
                     ) : null}
 

@@ -160,17 +160,88 @@ def parse_rfc3339_to_epoch(value: str | None) -> int:
         return 0
 
 
+def _extract_gemini_bucket_windows(
+    quota_obj: dict[str, Any],
+) -> tuple[int | None, int | None, int | None, int | None]:
+    groups = quota_obj.get("quota_groups")
+    if not isinstance(groups, list):
+        return None, None, None, None
+
+    five_h_pct: int | None = None
+    five_h_reset: int | None = None
+    weekly_pct: int | None = None
+    weekly_reset: int | None = None
+
+    def parse_bucket(bobj: dict[str, Any]) -> tuple[int, int | None] | None:
+        frac = bobj.get("remaining_fraction")
+        if not isinstance(frac, (int, float)) or isinstance(frac, bool):
+            return None
+        pct = max(0, min(100, int(round(float(frac) * 100.0))))
+        rt = bobj.get("reset_time")
+        rst_ms = None
+        if isinstance(rt, str) and rt.strip():
+            ep = parse_rfc3339_to_epoch(rt)
+            if ep > 0:
+                rst_ms = ep * 1000
+        return pct, rst_ms
+
+    # Pass 1: exact canonical bucket IDs (`gemini-5h`, `gemini-weekly`)
+    for grp in groups:
+        if not isinstance(grp, dict) or not isinstance(grp.get("buckets"), list):
+            continue
+        for bobj in grp["buckets"]:
+            if not isinstance(bobj, dict):
+                continue
+            bid = str(bobj.get("bucket_id") or "").strip().lower()
+            if bid == "gemini-5h" and five_h_pct is None:
+                parsed = parse_bucket(bobj)
+                if parsed is not None:
+                    five_h_pct, five_h_reset = parsed
+            elif bid == "gemini-weekly" and weekly_pct is None:
+                parsed = parse_bucket(bobj)
+                if parsed is not None:
+                    weekly_pct, weekly_reset = parsed
+
+    # Pass 2: fallback to primary "Gemini" group (excluding Argon/3P groups) by `window`
+    if five_h_pct is None or weekly_pct is None:
+        for grp in groups:
+            if not isinstance(grp, dict) or not isinstance(grp.get("buckets"), list):
+                continue
+            gname = str(grp.get("display_name") or "").lower()
+            if "gemini" not in gname or "argon" in gname:
+                continue
+            for bobj in grp["buckets"]:
+                if not isinstance(bobj, dict):
+                    continue
+                win = str(bobj.get("window") or "").strip().lower()
+                if win == "5h" and five_h_pct is None:
+                    parsed = parse_bucket(bobj)
+                    if parsed is not None:
+                        five_h_pct, five_h_reset = parsed
+                elif win == "weekly" and weekly_pct is None:
+                    parsed = parse_bucket(bobj)
+                    if parsed is not None:
+                        weekly_pct, weekly_reset = parsed
+
+    return five_h_pct, five_h_reset, weekly_pct, weekly_reset
+
+
 def summarize_quota(quota_obj: dict[str, Any] | None) -> dict[str, Any] | None:
     if not isinstance(quota_obj, dict):
         return None
+    five_h_pct, five_h_reset_ms, weekly_pct, weekly_reset_ms = _extract_gemini_bucket_windows(quota_obj)
     models = quota_obj.get("models")
-    if not isinstance(models, list) or not models:
+    if (not isinstance(models, list) or not models) and five_h_pct is None and weekly_pct is None:
         tier = quota_obj.get("subscription_tier")
         if tier:
             return {
                 "geminiPercent": None,
                 "claudePercent": None,
                 "minPercent": None,
+                "fiveHourPercent": None,
+                "weeklyPercent": None,
+                "fiveHourResetAt": None,
+                "weeklyResetAt": None,
                 "resetAt": None,
                 "tier": str(tier),
                 "updatedAt": int(quota_obj.get("last_updated") or 0) * 1000 or None,
@@ -182,11 +253,11 @@ def summarize_quota(quota_obj: dict[str, Any] | None) -> dict[str, Any] | None:
     claude_entries: list[tuple[int, str | None]] = []
     all_entries: list[tuple[int, str | None]] = []
 
-    for item in models:
+    for item in (models if isinstance(models, list) else []):
         if not isinstance(item, dict):
             continue
         raw_pct = item.get("percentage")
-        if not isinstance(raw_pct, (int, float)):
+        if not isinstance(raw_pct, (int, float)) or isinstance(raw_pct, bool):
             continue
         pct = max(0, min(100, int(round(raw_pct))))
         name = str(item.get("name") or item.get("model") or "").lower()
@@ -204,9 +275,12 @@ def summarize_quota(quota_obj: dict[str, Any] | None) -> dict[str, Any] | None:
         entries_sorted = sorted(entries, key=lambda pair: pair[0])
         return entries_sorted[0]
 
-    gemini_pct, gemini_reset = pick_min(gemini_entries)
+    gemini_pct_models, gemini_reset = pick_min(gemini_entries)
     claude_pct, claude_reset = pick_min(claude_entries)
     overall_pct, overall_reset = pick_min(all_entries)
+
+    bucket_vals = [v for v in (five_h_pct, weekly_pct) if v is not None]
+    gemini_pct = gemini_pct_models if gemini_pct_models is not None else (min(bucket_vals) if bucket_vals else None)
 
     # Prefer Gemini quota as primary headline percent (matches Antigravity usage),
     # falling back to overall minimum.
@@ -218,6 +292,8 @@ def summarize_quota(quota_obj: dict[str, Any] | None) -> dict[str, Any] | None:
         ep = parse_rfc3339_to_epoch(primary_reset)
         if ep > 0:
             reset_at_ms = ep * 1000
+    if reset_at_ms is None:
+        reset_at_ms = five_h_reset_ms or weekly_reset_ms
 
     last_updated = quota_obj.get("last_updated")
     updated_ms = int(last_updated) * 1000 if isinstance(last_updated, (int, float)) and last_updated > 0 else None
@@ -226,6 +302,10 @@ def summarize_quota(quota_obj: dict[str, Any] | None) -> dict[str, Any] | None:
         "geminiPercent": gemini_pct,
         "claudePercent": claude_pct,
         "minPercent": primary_pct,
+        "fiveHourPercent": five_h_pct,
+        "weeklyPercent": weekly_pct,
+        "fiveHourResetAt": five_h_reset_ms,
+        "weeklyResetAt": weekly_reset_ms,
         "resetAt": reset_at_ms,
         "tier": str(quota_obj.get("subscription_tier") or "") or None,
         "updatedAt": updated_ms,

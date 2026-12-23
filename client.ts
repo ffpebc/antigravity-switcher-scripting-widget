@@ -5,6 +5,10 @@ export interface AccountQuotaSummary {
   geminiPercent: number | null
   claudePercent: number | null
   minPercent: number | null
+  fiveHourPercent?: number | null
+  weeklyPercent?: number | null
+  fiveHourResetAt?: number | null
+  weeklyResetAt?: number | null
   resetAt: number | null
   tier: string | null
   updatedAt: number | null
@@ -534,10 +538,30 @@ export function quotaColor(percent: number | null | undefined): string {
 
 export function getPrimaryQuotaPercent(account: SwitcherAccount): number | null {
   if (!account.quota) return null
+  if (typeof account.quota.fiveHourPercent === "number") return account.quota.fiveHourPercent
   if (typeof account.quota.geminiPercent === "number") return account.quota.geminiPercent
+  if (typeof account.quota.weeklyPercent === "number") return account.quota.weeklyPercent
   if (typeof account.quota.minPercent === "number") return account.quota.minPercent
   if (typeof account.quota.claudePercent === "number") return account.quota.claudePercent
   return null
+}
+
+export interface QuotaWindows {
+  fiveHour: number | null
+  weekly: number | null
+  fallback: number | null
+}
+
+export function getQuotaWindows(account: SwitcherAccount): QuotaWindows {
+  const q = account.quota
+  if (!q) {
+    return { fiveHour: null, weekly: null, fallback: null }
+  }
+  const fiveHour = typeof q.fiveHourPercent === "number" ? q.fiveHourPercent : null
+  const weekly = typeof q.weeklyPercent === "number" ? q.weeklyPercent : null
+  const fallback =
+    fiveHour === null && weekly === null ? getPrimaryQuotaPercent(account) : null
+  return { fiveHour, weekly, fallback }
 }
 
 /**

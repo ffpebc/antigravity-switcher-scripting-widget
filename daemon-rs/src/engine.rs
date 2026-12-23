@@ -210,6 +210,110 @@ pub fn default_alias_from_email(email: &str, name: &str) -> String {
     "Account".to_string()
 }
 
+fn extract_gemini_bucket_windows(
+    quota_obj: &BTreeMap<String, Json>,
+) -> (Option<i64>, Option<i64>, Option<i64>, Option<i64>) {
+    let Some(groups) = quota_obj.get("quota_groups").and_then(Json::as_array) else {
+        return (None, None, None, None);
+    };
+
+    let mut five_h_pct: Option<i64> = None;
+    let mut five_h_reset: Option<i64> = None;
+    let mut weekly_pct: Option<i64> = None;
+    let mut weekly_reset: Option<i64> = None;
+
+    let parse_bucket = |bobj: &BTreeMap<String, Json>| -> Option<(i64, Option<i64>)> {
+        let frac = bobj.get("remaining_fraction").and_then(Json::as_f64_num)?;
+        let pct = ((frac * 100.0).round() as i64).clamp(0, 100);
+        let reset_ms = bobj
+            .get("reset_time")
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(parse_rfc3339_to_epoch)
+            .filter(|&ep| ep > 0)
+            .map(|ep| ep * 1000);
+        Some((pct, reset_ms))
+    };
+
+    // Pass 1: exact canonical bucket IDs (`gemini-5h`, `gemini-weekly`)
+    for grp in groups {
+        let Some(buckets) = grp
+            .as_object()
+            .and_then(|g| g.get("buckets"))
+            .and_then(Json::as_array)
+        else {
+            continue;
+        };
+        for bucket in buckets {
+            let Some(bobj) = bucket.as_object() else {
+                continue;
+            };
+            let bid = bobj
+                .get("bucket_id")
+                .and_then(Json::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if bid == "gemini-5h" && five_h_pct.is_none() {
+                if let Some((pct, rst)) = parse_bucket(bobj) {
+                    five_h_pct = Some(pct);
+                    five_h_reset = rst;
+                }
+            } else if bid == "gemini-weekly" && weekly_pct.is_none() {
+                if let Some((pct, rst)) = parse_bucket(bobj) {
+                    weekly_pct = Some(pct);
+                    weekly_reset = rst;
+                }
+            }
+        }
+    }
+
+    // Pass 2: fallback to primary "Gemini" group (excluding Argon/3P groups) by `window`
+    if five_h_pct.is_none() || weekly_pct.is_none() {
+        for grp in groups {
+            let Some(gobj) = grp.as_object() else {
+                continue;
+            };
+            let gname = gobj
+                .get("display_name")
+                .and_then(Json::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !gname.contains("gemini") || gname.contains("argon") {
+                continue;
+            }
+            let Some(buckets) = gobj.get("buckets").and_then(Json::as_array) else {
+                continue;
+            };
+            for bucket in buckets {
+                let Some(bobj) = bucket.as_object() else {
+                    continue;
+                };
+                let win = bobj
+                    .get("window")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if win == "5h" && five_h_pct.is_none() {
+                    if let Some((pct, rst)) = parse_bucket(bobj) {
+                        five_h_pct = Some(pct);
+                        five_h_reset = rst;
+                    }
+                } else if win == "weekly" && weekly_pct.is_none() {
+                    if let Some((pct, rst)) = parse_bucket(bobj) {
+                        weekly_pct = Some(pct);
+                        weekly_reset = rst;
+                    }
+                }
+            }
+        }
+    }
+
+    (five_h_pct, five_h_reset, weekly_pct, weekly_reset)
+}
+
 pub fn summarize_quota(quota_opt: Option<&Json>) -> Option<Json> {
     let quota_obj = quota_opt?.as_object()?;
     let tier_str = quota_obj
@@ -228,26 +332,36 @@ pub fn summarize_quota(quota_opt: Option<&Json>) -> Option<Json> {
         .map(Json::is_truthy)
         .unwrap_or(false);
 
-    let models = match quota_obj.get("models").and_then(Json::as_array) {
-        Some(list) if !list.is_empty() => list,
-        _ => {
-            if let Some(tier) = tier_str {
-                return Some(Json::object([
-                    ("geminiPercent", Json::Null),
-                    ("claudePercent", Json::Null),
-                    ("minPercent", Json::Null),
-                    ("resetAt", Json::Null),
-                    ("tier", Json::Str(tier)),
-                    (
-                        "updatedAt",
-                        last_updated_ms.map(Json::Int).unwrap_or(Json::Null),
-                    ),
-                    ("isForbidden", Json::Bool(is_forbidden)),
-                ]));
-            }
-            return None;
+    let (five_h_pct, five_h_reset_ms, weekly_pct, weekly_reset_ms) =
+        extract_gemini_bucket_windows(quota_obj);
+
+    let models = quota_obj
+        .get("models")
+        .and_then(Json::as_array)
+        .map(|v| v.as_slice())
+        .unwrap_or(&[]);
+
+    if models.is_empty() && five_h_pct.is_none() && weekly_pct.is_none() {
+        if let Some(tier) = tier_str {
+            return Some(Json::object([
+                ("geminiPercent", Json::Null),
+                ("claudePercent", Json::Null),
+                ("minPercent", Json::Null),
+                ("fiveHourPercent", Json::Null),
+                ("weeklyPercent", Json::Null),
+                ("fiveHourResetAt", Json::Null),
+                ("weeklyResetAt", Json::Null),
+                ("resetAt", Json::Null),
+                ("tier", Json::Str(tier)),
+                (
+                    "updatedAt",
+                    last_updated_ms.map(Json::Int).unwrap_or(Json::Null),
+                ),
+                ("isForbidden", Json::Bool(is_forbidden)),
+            ]));
         }
-    };
+        return None;
+    }
 
     let mut gemini_entries: Vec<(i64, Option<String>)> = Vec::new();
     let mut claude_entries: Vec<(i64, Option<String>)> = Vec::new();
@@ -295,17 +409,26 @@ pub fn summarize_quota(quota_opt: Option<&Json>) -> Option<Json> {
         (Some(best.0), best.1.clone())
     }
 
-    let (gemini_pct, gemini_reset) = pick_min(&gemini_entries);
+    let (gemini_pct_models, gemini_reset) = pick_min(&gemini_entries);
     let (claude_pct, claude_reset) = pick_min(&claude_entries);
     let (overall_pct, overall_reset) = pick_min(&all_entries);
 
+    let bucket_min = match (five_h_pct, weekly_pct) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    let gemini_pct = gemini_pct_models.or(bucket_min);
     let primary_pct = gemini_pct.or(overall_pct);
     let primary_reset = gemini_reset.or(overall_reset).or(claude_reset);
     let reset_at_ms = primary_reset
         .as_deref()
         .map(parse_rfc3339_to_epoch)
         .filter(|&ep| ep > 0)
-        .map(|ep| ep * 1000);
+        .map(|ep| ep * 1000)
+        .or(five_h_reset_ms)
+        .or(weekly_reset_ms);
 
     Some(Json::object([
         (
@@ -319,6 +442,22 @@ pub fn summarize_quota(quota_opt: Option<&Json>) -> Option<Json> {
         (
             "minPercent",
             primary_pct.map(Json::Int).unwrap_or(Json::Null),
+        ),
+        (
+            "fiveHourPercent",
+            five_h_pct.map(Json::Int).unwrap_or(Json::Null),
+        ),
+        (
+            "weeklyPercent",
+            weekly_pct.map(Json::Int).unwrap_or(Json::Null),
+        ),
+        (
+            "fiveHourResetAt",
+            five_h_reset_ms.map(Json::Int).unwrap_or(Json::Null),
+        ),
+        (
+            "weeklyResetAt",
+            weekly_reset_ms.map(Json::Int).unwrap_or(Json::Null),
         ),
         ("resetAt", reset_at_ms.map(Json::Int).unwrap_or(Json::Null)),
         ("tier", tier_str.map(Json::Str).unwrap_or(Json::Null)),

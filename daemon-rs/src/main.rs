@@ -111,14 +111,25 @@ fn cmd_status(engine: &AccountSwitcherEngine, as_json: bool) {
         };
         let mut q_str = String::from("—");
         if let Some(q) = acc.get("quota").and_then(Json::as_object) {
-            if let Some(gp) = q.get("geminiPercent").and_then(Json::as_i64_loose) {
+            let fh = q.get("fiveHourPercent").and_then(Json::as_i64_loose);
+            let wk = q.get("weeklyPercent").and_then(Json::as_i64_loose);
+            if fh.is_some() || wk.is_some() {
+                let mut parts = Vec::new();
+                if let Some(v) = fh {
+                    parts.push(format!("5ч {v}%"));
+                }
+                if let Some(v) = wk {
+                    parts.push(format!("7д {v}%"));
+                }
+                q_str = parts.join(" / ");
+            } else if let Some(gp) = q.get("geminiPercent").and_then(Json::as_i64_loose) {
                 q_str = format!("Gemini {gp}%");
             }
             if let Some(cp) = q.get("claudePercent").and_then(Json::as_i64_loose) {
                 if q_str == "—" {
                     q_str = format!("Claude {cp}%");
                 } else {
-                    q_str.push_str(&format!(" / Claude {cp}%"));
+                    q_str.push_str(&format!(" | Claude {cp}%"));
                 }
             }
         }
@@ -907,6 +918,49 @@ mod tests {
         assert_eq!(st_err, 500);
         let (st_h, _, _) = env.req("GET", "/health", None, Some(""));
         assert_eq!(st_h, 200);
+    }
+
+    #[test]
+    fn quota_groups_extracts_5h_and_weekly_ignoring_argon_and_3p() {
+        let q = json::parse(
+            r#"{
+              "subscription_tier": "PRO",
+              "last_updated": 1798018606,
+              "quota_groups": [
+                {
+                  "display_name": "Gemini Models",
+                  "buckets": [
+                    {"bucket_id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.3228598, "reset_time": "2026-12-25T08:39:26Z"},
+                    {"bucket_id": "gemini-5h", "window": "5h", "remaining_fraction": 0.0, "reset_time": "2026-12-23T10:53:37Z"}
+                  ]
+                },
+                {
+                  "display_name": "Claude and GPT models",
+                  "buckets": [
+                    {"bucket_id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": ""},
+                    {"bucket_id": "3p-5h", "window": "5h", "remaining_fraction": 1.0, "reset_time": ""}
+                  ]
+                },
+                {
+                  "display_name": "Gemini 4 Argon",
+                  "buckets": [
+                    {"bucket_id": "gemini-argon-wtu-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": ""}
+                  ]
+                }
+              ],
+              "models": [
+                {"name": "gemini-4-neon-medium", "percentage": 0, "reset_time": "2026-12-23T10:53:37Z"},
+                {"name": "claude-opus-5-5-medium", "percentage": 100, "reset_time": "2026-12-23T14:36:46Z"}
+              ]
+            }"#,
+        )
+        .unwrap();
+        let summary = super::engine::summarize_quota(Some(&q)).unwrap();
+        assert_eq!(summary.get_i64("fiveHourPercent"), Some(0));
+        assert_eq!(summary.get_i64("weeklyPercent"), Some(32));
+        assert!(summary.get_i64("fiveHourResetAt").unwrap() > 0);
+        assert!(summary.get_i64("weeklyResetAt").unwrap() > 0);
+        assert_eq!(summary.get_i64("claudePercent"), Some(100));
     }
 
     #[test]

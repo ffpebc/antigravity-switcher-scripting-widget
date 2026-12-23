@@ -22,7 +22,7 @@ import {
   ANTIGRAVITY_WATERMARK_SVG,
   formatActionNoteForWidget,
   formatClockTime,
-  getPrimaryQuotaPercent,
+  getQuotaWindows,
   isConfigured,
   loadSettings,
   loadState,
@@ -138,6 +138,91 @@ function GlassCircleAction({
   )
 }
 
+function DualQuotaInline({
+  account,
+  compact,
+}: {
+  account: SwitcherAccount
+  compact: boolean
+}) {
+  const { fiveHour, weekly, fallback } = getQuotaWindows(account)
+  const labelFont = compact ? 8.5 : 9.5
+  const valueFont = compact ? 9.5 : 11
+
+  if (fiveHour === null && weekly === null) {
+    if (fallback === null) return null
+    return (
+      <Text
+        font={valueFont}
+        fontWeight="bold"
+        monospacedDigit
+        foregroundStyle={quotaColor(fallback)}
+        lineLimit={1}
+      >
+        {`${fallback}%`}
+      </Text>
+    )
+  }
+
+  return (
+    <HStack alignment="center" spacing={compact ? 3 : 4}>
+      {fiveHour !== null ? (
+        <HStack alignment="center" spacing={2}>
+          <Text
+            font={labelFont}
+            fontWeight="semibold"
+            foregroundStyle="rgba(255, 255, 255, 0.56)"
+            lineLimit={1}
+          >
+            5ч
+          </Text>
+          <Text
+            font={valueFont}
+            fontWeight="bold"
+            monospacedDigit
+            foregroundStyle={quotaColor(fiveHour)}
+            lineLimit={1}
+          >
+            {`${fiveHour}%`}
+          </Text>
+        </HStack>
+      ) : null}
+
+      {fiveHour !== null && weekly !== null ? (
+        <Text
+          font={labelFont}
+          foregroundStyle="rgba(255, 255, 255, 0.30)"
+          lineLimit={1}
+        >
+          ·
+        </Text>
+      ) : null}
+
+      {weekly !== null ? (
+        <HStack alignment="center" spacing={2}>
+          <Text
+            font={labelFont}
+            fontWeight="semibold"
+            foregroundStyle="rgba(255, 255, 255, 0.56)"
+            lineLimit={1}
+          >
+            7д
+          </Text>
+          <Text
+            font={valueFont}
+            fontWeight="bold"
+            monospacedDigit
+            foregroundStyle={quotaColor(weekly)}
+            lineLimit={1}
+          >
+            {`${weekly}%`}
+          </Text>
+        </HStack>
+      ) : null}
+    </HStack>
+  )
+}
+
 function SmallAccountPill({
   account,
   online,
@@ -147,7 +232,8 @@ function SmallAccountPill({
   online: boolean
   showQuota: boolean
 }) {
-  const pct = showQuota ? getPrimaryQuotaPercent(account) : null
+  const { fiveHour, weekly, fallback } = getQuotaWindows(account)
+  const hasQuota = showQuota && (fiveHour !== null || weekly !== null || fallback !== null)
   const isActive = account.isActive
   const missingCreds = !account.hasCredentials
   // Tapping active account refreshes safely; tapping non-active switches immediately
@@ -157,14 +243,14 @@ function SmallAccountPill({
 
   return (
     <Button intent={intent} buttonStyle="plain">
-      <HStack
-        alignment="center"
-        spacing={6}
-        padding={{ horizontal: 9, vertical: 4 }}
-        frame={{ maxWidth: "infinity", minHeight: 27, maxHeight: 27, alignment: "leading" }}
+      <VStack
+        alignment="leading"
+        spacing={1.5}
+        padding={{ horizontal: 8, vertical: 3.5 }}
+        frame={{ maxWidth: "infinity", maxHeight: "infinity", alignment: "leading" }}
         background={
           <RoundedRectangle
-            cornerRadius={10}
+            cornerRadius={11}
             fill={
               isActive
                 ? {
@@ -195,66 +281,66 @@ function SmallAccountPill({
           />
         }
       >
-        {isActive ? (
-          <Image
-            systemName="checkmark.circle.fill"
-            font={11}
-            foregroundStyle="#7CF2C2"
-          />
-        ) : missingCreds ? (
-          <Image
-            systemName="exclamationmark.triangle.fill"
-            font={10}
-            foregroundStyle="#F7C873"
-          />
-        ) : (
-          <Circle
-            fill={online ? account.accentColor : "rgba(255, 255, 255, 0.36)"}
-            frame={{ width: 6, height: 6 }}
-          />
-        )}
+        <HStack alignment="center" spacing={5}>
+          {isActive ? (
+            <Image
+              systemName="checkmark.circle.fill"
+              font={10}
+              foregroundStyle="#7CF2C2"
+            />
+          ) : missingCreds ? (
+            <Image
+              systemName="exclamationmark.triangle.fill"
+              font={9.5}
+              foregroundStyle="#F7C873"
+            />
+          ) : (
+            <Circle
+              fill={online ? account.accentColor : "rgba(255, 255, 255, 0.36)"}
+              frame={{ width: 5.5, height: 5.5 }}
+            />
+          )}
 
-        <Text
-          font={11}
-          fontWeight={isActive ? "bold" : "semibold"}
-          foregroundStyle={
-            missingCreds
-              ? "rgba(255, 255, 255, 0.76)"
-              : online
-                ? "rgba(255, 255, 255, 0.96)"
-                : "rgba(255, 255, 255, 0.72)"
-          }
-          lineLimit={1}
-        >
-          {account.alias}
-        </Text>
-
-        <Spacer minLength={2} />
-
-        {missingCreds ? (
-          <Image
-            systemName="key.slash"
-            font={9}
-            foregroundStyle="#F7C873"
-          />
-        ) : pct !== null ? (
           <Text
-            font={10}
-            fontWeight="bold"
-            monospacedDigit
-            foregroundStyle={quotaColor(pct)}
+            font={11}
+            fontWeight={isActive ? "bold" : "semibold"}
+            foregroundStyle={
+              missingCreds
+                ? "rgba(255, 255, 255, 0.76)"
+                : online
+                  ? "rgba(255, 255, 255, 0.96)"
+                  : "rgba(255, 255, 255, 0.72)"
+            }
             lineLimit={1}
           >
-            {`${pct}%`}
+            {account.alias}
           </Text>
-        ) : !isActive ? (
-          <Image
-            systemName="chevron.right"
-            font={8}
-            foregroundStyle="rgba(255, 255, 255, 0.45)"
-          />
+
+          <Spacer minLength={2} />
+
+          {missingCreds ? (
+            <Image
+              systemName="key.slash"
+              font={8.5}
+              foregroundStyle="#F7C873"
+            />
+          ) : !hasQuota && !isActive ? (
+            <Image
+              systemName="chevron.right"
+              font={8}
+              foregroundStyle="rgba(255, 255, 255, 0.45)"
+            />
+          ) : null}
+        </HStack>
+
+        {missingCreds ? (
+          <Text font={8.5} fontWeight="semibold" foregroundStyle="#F7C873" lineLimit={1}>
+            Нет токена
+          </Text>
+        ) : hasQuota ? (
+          <DualQuotaInline account={account} compact={true} />
         ) : null}
-      </HStack>
+      </VStack>
     </Button>
   )
 }
@@ -282,14 +368,14 @@ function SmallSwitcherWidget({
         resizable
         antialiased
         interpolation="high"
-        frame={{ width: 112, height: 112 }}
+        frame={{ width: 118, height: 118 }}
         opacity={settings.theme === "obsidian" ? 0.5 : 0.3}
       />
 
       <VStack
         alignment="leading"
         spacing={5}
-        padding={10}
+        padding={9}
         frame={{ maxWidth: "infinity", maxHeight: "infinity", alignment: "topLeading" }}
       >
         {/* Top bar (2x2): icon + laptop status dot + inline tap feedback or status + quick cycle/refresh */}
@@ -321,20 +407,24 @@ function SmallSwitcherWidget({
           {state.accounts.length > 1 && configured ? (
             <GlassCircleAction
               symbol="arrow.left.arrow.right"
-              size={21}
+              size={20}
               intent={CycleAccountIntent(undefined)}
             />
           ) : (
             <GlassCircleAction
               symbol="arrow.clockwise"
-              size={21}
+              size={20}
               intent={RefreshSwitcherIntent(undefined)}
             />
           )}
         </HStack>
 
         {visibleAccounts.length === 0 ? (
-          <VStack alignment="leading" spacing={4} frame={{ maxWidth: "infinity" }}>
+          <VStack
+            alignment="leading"
+            spacing={4}
+            frame={{ maxWidth: "infinity", maxHeight: "infinity" }}
+          >
             <Spacer />
             <Text
               font={12}
@@ -354,7 +444,11 @@ function SmallSwitcherWidget({
             <Spacer />
           </VStack>
         ) : (
-          <VStack alignment="leading" spacing={5} frame={{ maxWidth: "infinity" }}>
+          <VStack
+            alignment="leading"
+            spacing={5}
+            frame={{ maxWidth: "infinity", maxHeight: "infinity" }}
+          >
             {visibleAccounts.map((acc) => (
               <SmallAccountPill
                 key={acc.id}
@@ -379,7 +473,8 @@ function MediumAccountRow({
   online: boolean
   settings: SwitcherSettings
 }) {
-  const pct = settings.showQuota ? getPrimaryQuotaPercent(account) : null
+  const { fiveHour, weekly, fallback } = getQuotaWindows(account)
+  const hasQuota = settings.showQuota && (fiveHour !== null || weekly !== null || fallback !== null)
   const isActive = account.isActive
   const missingCreds = !account.hasCredentials
   const intent = isActive
@@ -391,8 +486,8 @@ function MediumAccountRow({
       <HStack
         alignment="center"
         spacing={7}
-        padding={{ horizontal: 10, vertical: 4 }}
-        frame={{ maxWidth: "infinity", minHeight: 28, maxHeight: 28, alignment: "leading" }}
+        padding={{ horizontal: 10, vertical: 5 }}
+        frame={{ maxWidth: "infinity", maxHeight: "infinity", alignment: "leading" }}
         background={
           <RoundedRectangle
             cornerRadius={11}
@@ -445,51 +540,33 @@ function MediumAccountRow({
           />
         )}
 
-        <Text
-          font={12}
-          fontWeight={isActive ? "bold" : "semibold"}
-          foregroundStyle={
-            online
-              ? "rgba(255, 255, 255, 0.96)"
-              : "rgba(255, 255, 255, 0.74)"
-          }
-          lineLimit={1}
-        >
-          {account.alias}
-        </Text>
-
-        {settings.showEmail ? (
+        <VStack alignment="leading" spacing={1}>
           <Text
-            font={10}
-            foregroundStyle="rgba(255, 255, 255, 0.54)"
+            font={12}
+            fontWeight={isActive ? "bold" : "semibold"}
+            foregroundStyle={
+              online
+                ? "rgba(255, 255, 255, 0.96)"
+                : "rgba(255, 255, 255, 0.74)"
+            }
             lineLimit={1}
           >
-            {account.maskedEmail}
+            {account.alias}
           </Text>
-        ) : account.quota?.tier ? (
-          <Text
-            font={9}
-            fontWeight="semibold"
-            foregroundStyle="rgba(255, 255, 255, 0.55)"
-            lineLimit={1}
-          >
-            {account.quota.tier}
-          </Text>
-        ) : null}
+          {settings.showEmail ? (
+            <Text
+              font={9}
+              foregroundStyle="rgba(255, 255, 255, 0.54)"
+              lineLimit={1}
+            >
+              {account.maskedEmail}
+            </Text>
+          ) : null}
+        </VStack>
 
-        <Spacer />
+        <Spacer minLength={4} />
 
-        {pct !== null ? (
-          <Text
-            font={11}
-            fontWeight="bold"
-            monospacedDigit
-            foregroundStyle={quotaColor(pct)}
-            lineLimit={1}
-          >
-            {`${pct}%`}
-          </Text>
-        ) : null}
+        {hasQuota ? <DualQuotaInline account={account} compact={false} /> : null}
 
         <HStack
           alignment="center"
@@ -545,24 +622,23 @@ function MediumAccountTile({
   showQuota: boolean
   tall: boolean
 }) {
-  const pct = showQuota ? getPrimaryQuotaPercent(account) : null
+  const { fiveHour, weekly, fallback } = getQuotaWindows(account)
+  const hasQuota = showQuota && (fiveHour !== null || weekly !== null || fallback !== null)
   const isActive = account.isActive
   const missingCreds = !account.hasCredentials
   const intent = isActive
     ? RefreshSwitcherIntent(undefined)
     : SwitchAccountIntent({ accountId: account.id })
-  const tileHeight = tall ? 44 : 28
 
   return (
     <Button intent={intent} buttonStyle="plain">
-      <HStack
-        alignment="center"
-        spacing={6}
-        padding={{ horizontal: 9, vertical: tall ? 7 : 5 }}
+      <VStack
+        alignment="leading"
+        spacing={tall ? 3 : 1.5}
+        padding={{ horizontal: 9, vertical: tall ? 6 : 3.5 }}
         frame={{
           maxWidth: "infinity",
-          minHeight: tileHeight,
-          maxHeight: tileHeight,
+          maxHeight: "infinity",
           alignment: "leading",
         }}
         background={
@@ -598,26 +674,26 @@ function MediumAccountTile({
           />
         }
       >
-        {isActive ? (
-          <Image
-            systemName="checkmark.circle.fill"
-            font={11}
-            foregroundStyle="#7CF2C2"
-          />
-        ) : missingCreds ? (
-          <Image
-            systemName="exclamationmark.triangle.fill"
-            font={10}
-            foregroundStyle="#F7C873"
-          />
-        ) : (
-          <Circle
-            fill={online ? account.accentColor : "rgba(255, 255, 255, 0.36)"}
-            frame={{ width: 6, height: 6 }}
-          />
-        )}
+        <HStack alignment="center" spacing={5}>
+          {isActive ? (
+            <Image
+              systemName="checkmark.circle.fill"
+              font={10.5}
+              foregroundStyle="#7CF2C2"
+            />
+          ) : missingCreds ? (
+            <Image
+              systemName="exclamationmark.triangle.fill"
+              font={10}
+              foregroundStyle="#F7C873"
+            />
+          ) : (
+            <Circle
+              fill={online ? account.accentColor : "rgba(255, 255, 255, 0.36)"}
+              frame={{ width: 6, height: 6 }}
+            />
+          )}
 
-        <VStack alignment="leading" spacing={1}>
           <Text
             font={11}
             fontWeight={isActive ? "bold" : "semibold"}
@@ -632,43 +708,34 @@ function MediumAccountTile({
           >
             {account.alias}
           </Text>
-          {tall ? (
-            <Text
-              font={9}
-              foregroundStyle={
-                isActive
-                  ? "#7CF2C2"
-                  : missingCreds
-                    ? "#F7C873"
-                    : "rgba(255, 255, 255, 0.58)"
-              }
-              lineLimit={1}
-            >
-              {isActive ? "Активен" : missingCreds ? "Нет токена" : account.maskedEmail}
-            </Text>
+
+          <Spacer minLength={2} />
+
+          {missingCreds ? (
+            <Image
+              systemName="key.slash"
+              font={8.5}
+              foregroundStyle="#F7C873"
+            />
           ) : null}
-        </VStack>
+        </HStack>
 
-        <Spacer minLength={2} />
-
-        {missingCreds && !tall ? (
-          <Image
-            systemName="key.slash"
-            font={9}
-            foregroundStyle="#F7C873"
-          />
-        ) : pct !== null ? (
+        {missingCreds ? (
+          <Text font={8.5} fontWeight="semibold" foregroundStyle="#F7C873" lineLimit={1}>
+            Нет токена
+          </Text>
+        ) : hasQuota ? (
+          <DualQuotaInline account={account} compact={true} />
+        ) : tall ? (
           <Text
-            font={10}
-            fontWeight="bold"
-            monospacedDigit
-            foregroundStyle={quotaColor(pct)}
+            font={9}
+            foregroundStyle={isActive ? "#7CF2C2" : "rgba(255, 255, 255, 0.58)"}
             lineLimit={1}
           >
-            {`${pct}%`}
+            {isActive ? "Активен" : account.maskedEmail}
           </Text>
         ) : null}
-      </HStack>
+      </VStack>
     </Button>
   )
 }
@@ -836,7 +903,11 @@ function MediumSwitcherWidget({
             </Text>
           </VStack>
         ) : useGrid ? (
-          <VStack alignment="leading" spacing={5} frame={{ maxWidth: "infinity" }}>
+          <VStack
+            alignment="leading"
+            spacing={5}
+            frame={{ maxWidth: "infinity", maxHeight: "infinity" }}
+          >
             {rows.map((pair, rIdx) =>
               pair.length === 1 ? (
                 <MediumAccountRow
@@ -846,7 +917,11 @@ function MediumSwitcherWidget({
                   settings={settings}
                 />
               ) : (
-                <HStack key={`row-${rIdx}`} spacing={6} frame={{ maxWidth: "infinity" }}>
+                <HStack
+                  key={`row-${rIdx}`}
+                  spacing={6}
+                  frame={{ maxWidth: "infinity", maxHeight: "infinity" }}
+                >
                   {pair.map((acc) => (
                     <MediumAccountTile
                       key={acc.id}
@@ -861,7 +936,11 @@ function MediumSwitcherWidget({
             )}
           </VStack>
         ) : (
-          <VStack alignment="leading" spacing={5} frame={{ maxWidth: "infinity" }}>
+          <VStack
+            alignment="leading"
+            spacing={5}
+            frame={{ maxWidth: "infinity", maxHeight: "infinity" }}
+          >
             {visibleAccounts.map((acc) => (
               <MediumAccountRow
                 key={acc.id}

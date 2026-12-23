@@ -45,9 +45,21 @@ def cmd_status(engine: AccountSwitcherEngine, as_json: bool) -> int:
         mark = "★" if acc["isActive"] else " "
         pin = "📌" if acc["pinned"] else "  "
         q = acc.get("quota") or {}
-        q_str = f"Gemini {q['geminiPercent']}%" if q.get("geminiPercent") is not None else "—"
+        fh = q.get("fiveHourPercent")
+        wk = q.get("weeklyPercent")
+        if fh is not None or wk is not None:
+            parts = []
+            if fh is not None:
+                parts.append(f"5ч {fh}%")
+            if wk is not None:
+                parts.append(f"7д {wk}%")
+            q_str = " / ".join(parts)
+        elif q.get("geminiPercent") is not None:
+            q_str = f"Gemini {q['geminiPercent']}%"
+        else:
+            q_str = "—"
         if q.get("claudePercent") is not None:
-            q_str += f" / Claude {q['claudePercent']}%"
+            q_str = f"Claude {q['claudePercent']}%" if q_str == "—" else f"{q_str} | Claude {q['claudePercent']}%"
         creds = "OK" if acc["hasCredentials"] else "НЕТ ТОКЕНА"
         print(f" {mark} {idx}. {acc['alias']:<18} {acc['maskedEmail']:<26} [{creds}]  {q_str}  {pin}  id={acc['id']}")
     return 0
