@@ -3,6 +3,9 @@
 
 use crate::backends::{KeyringBackend, LinuxProcBackend, ProcessBackend, SecretToolKeyring};
 use crate::json::{self, Json};
+#[cfg(test)]
+use crate::oauth::NoopCloudBackend;
+use crate::oauth::{CloudBackend, CurlCloudBackend};
 use crate::sys::{
     atomic_write_json, constant_time_eq, detect_lan_ips, file_mode, format_rfc3339_from_epoch,
     hostname, now_ms, now_secs, parse_rfc3339_to_epoch, percent_encode, random_hex,
@@ -12,12 +15,18 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 use std::time::Duration;
 
-pub const VERSION: &str = "1.0.0";
+pub const VERSION: &str = "1.3.0";
 pub const DEFAULT_HOST: &str = "0.0.0.0";
 pub const DEFAULT_PORT: u16 = 8745;
+const DEFAULT_QUOTA_CACHE_TTL_SECS: i64 = 180;
+const SWITCH_TOKEN_MIN_TTL_SECS: i64 = 2700;
+const QUOTA_TOKEN_MIN_TTL_SECS: i64 = 600;
+const KEEPALIVE_TOKEN_MIN_TTL_SECS: i64 = 1500;
+const INLINE_QUOTA_WAIT_MS: u64 = 1350;
 
 pub const KEYRING_SERVICE: &str = "gemini";
 pub const KEYRING_UNIFIED_USERNAME: &str = "antigravity-unified";
@@ -111,6 +120,10 @@ impl DaemonPaths {
 
     pub fn meta_file(&self) -> PathBuf {
         self.config_dir.join("accounts_meta.json")
+    }
+
+    pub fn live_cache_file(&self) -> PathBuf {
+        self.config_dir.join("live_cache.json")
     }
 
     pub fn custom_accounts_dir(&self) -> PathBuf {
@@ -516,27 +529,41 @@ impl InternalAccount {
     }
 }
 
+#[derive(Clone)]
 pub struct AccountSwitcherEngine {
     pub paths: DaemonPaths,
-    keyring: Box<dyn KeyringBackend>,
-    processes: Box<dyn ProcessBackend>,
-    lock: Mutex<()>,
+    keyring: Arc<dyn KeyringBackend>,
+    processes: Arc<dyn ProcessBackend>,
+    cloud: Arc<dyn CloudBackend>,
+    lock: Arc<Mutex<()>>,
+    refresh_state: Arc<(Mutex<bool>, Condvar)>,
     config: BTreeMap<String, Json>,
 }
 
 impl AccountSwitcherEngine {
     pub fn new(paths: DaemonPaths) -> Result<Self, String> {
-        Self::with_backends(
+        Self::with_all_backends(
             paths,
             Box::new(SecretToolKeyring::default()),
             Box::new(LinuxProcBackend),
+            Box::new(CurlCloudBackend::default()),
         )
     }
 
+    #[cfg(test)]
     pub fn with_backends(
         paths: DaemonPaths,
         keyring: Box<dyn KeyringBackend>,
         processes: Box<dyn ProcessBackend>,
+    ) -> Result<Self, String> {
+        Self::with_all_backends(paths, keyring, processes, Box::new(NoopCloudBackend))
+    }
+
+    pub fn with_all_backends(
+        paths: DaemonPaths,
+        keyring: Box<dyn KeyringBackend>,
+        processes: Box<dyn ProcessBackend>,
+        cloud: Box<dyn CloudBackend>,
     ) -> Result<Self, String> {
         fs::create_dir_all(&paths.config_dir)
             .map_err(|e| format!("mkdir {}: {e}", paths.config_dir.display()))?;
@@ -551,11 +578,76 @@ impl AccountSwitcherEngine {
         let config = Self::load_or_init_config(&paths)?;
         Ok(Self {
             paths,
-            keyring,
-            processes,
-            lock: Mutex::new(()),
+            keyring: Arc::from(keyring),
+            processes: Arc::from(processes),
+            cloud: Arc::from(cloud),
+            lock: Arc::new(Mutex::new(())),
+            refresh_state: Arc::new((Mutex::new(false), Condvar::new())),
             config,
         })
+    }
+
+    pub fn is_refresh_in_flight(&self) -> bool {
+        let (mtx, _) = &*self.refresh_state;
+        *mtx.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn resolve_oauth_client(&self) -> Option<(String, String)> {
+        let env_id = std::env::var("AG_SWITCHER_OAUTH_CLIENT_ID")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let env_sec = std::env::var("AG_SWITCHER_OAUTH_CLIENT_SECRET")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let (Some(id), Some(sec)) = (env_id, env_sec) {
+            return Some((id, sec));
+        }
+
+        let cfg_id = self
+            .config
+            .get("oauth_client_id")
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)?;
+        let cfg_sec = self
+            .config
+            .get("oauth_client_secret")
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)?;
+        Some((cfg_id, cfg_sec))
+    }
+
+    fn quota_cache_ttl_secs(&self) -> i64 {
+        self.config
+            .get("quota_cache_ttl_secs")
+            .and_then(Json::as_i64_loose)
+            .filter(|&v| v >= 30)
+            .unwrap_or(DEFAULT_QUOTA_CACHE_TTL_SECS)
+    }
+
+    fn load_live_cache(&self) -> BTreeMap<String, BTreeMap<String, Json>> {
+        let mut out = BTreeMap::new();
+        if let Some(Json::Object(map)) = read_json_safe(&self.paths.live_cache_file()) {
+            for (k, v) in map {
+                if let Json::Object(inner) = v {
+                    out.insert(k, inner);
+                }
+            }
+        }
+        out
+    }
+
+    fn save_live_cache(&self, cache: &BTreeMap<String, BTreeMap<String, Json>>) {
+        let mut root = BTreeMap::new();
+        for (k, v) in cache {
+            root.insert(k.clone(), Json::Object(v.clone()));
+        }
+        let _ = atomic_write_json(&self.paths.live_cache_file(), &Json::Object(root), 0o600);
     }
 
     fn load_or_init_config(paths: &DaemonPaths) -> Result<BTreeMap<String, Json>, String> {
@@ -826,7 +918,7 @@ impl AccountSwitcherEngine {
                     .unwrap_or(0),
                 disabled: obj.get("disabled").map(Json::is_truthy).unwrap_or(false),
                 token,
-                quota: None,
+                quota: summarize_quota(obj.get("quota")),
                 tools_id: None,
                 custom_id: Some(aid),
                 token_updated_at: obj
@@ -868,9 +960,76 @@ impl AccountSwitcherEngine {
                         existing.token.insert(k, v);
                     }
                 }
+                if existing.quota.is_none() && acc.quota.is_some() {
+                    existing.quota = acc.quota;
+                }
             } else {
                 index_by_email.insert(key, ordered.len());
                 ordered.push(acc);
+            }
+        }
+
+        // Overlay fresher OAuth tokens & direct live quotas from standalone `live_cache.json`
+        let live_cache = self.load_live_cache();
+        for acc in &mut ordered {
+            let entry = live_cache
+                .get(&acc.id)
+                .or_else(|| live_cache.get(&acc.email.to_ascii_lowercase()));
+            let Some(ce) = entry else {
+                continue;
+            };
+            let cached_exp = ce
+                .get("expiry_timestamp")
+                .and_then(Json::as_i64_loose)
+                .unwrap_or(0);
+            let cached_at = ce
+                .get("access_token")
+                .and_then(Json::as_str)
+                .unwrap_or("")
+                .trim();
+            if !cached_at.is_empty() && cached_exp > acc.token_i64("expiry_timestamp") {
+                acc.token
+                    .insert("access_token".to_string(), Json::Str(cached_at.to_string()));
+                acc.token
+                    .insert("expiry_timestamp".to_string(), Json::Int(cached_exp));
+                if let Some(id_tok) = ce
+                    .get("id_token")
+                    .and_then(Json::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    acc.token
+                        .insert("id_token".to_string(), Json::Str(id_tok.to_string()));
+                }
+                if let Some(tt) = ce
+                    .get("token_type")
+                    .and_then(Json::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    acc.token
+                        .insert("token_type".to_string(), Json::Str(tt.to_string()));
+                }
+            }
+            if acc.token_str("project_id").is_empty() {
+                if let Some(proj) = ce
+                    .get("project_id")
+                    .and_then(Json::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    acc.token
+                        .insert("project_id".to_string(), Json::Str(proj.to_string()));
+                }
+            }
+            if let Some(cached_q) = ce.get("quota_summary").filter(|q| q.as_object().is_some()) {
+                let cached_upd = cached_q.get_i64("updatedAt").unwrap_or(0);
+                let existing_upd = acc
+                    .quota
+                    .as_ref()
+                    .and_then(|q| q.get_i64("updatedAt"))
+                    .unwrap_or(0);
+                if acc.quota.is_none() || cached_upd >= existing_upd {
+                    acc.quota = Some(cached_q.clone());
+                }
             }
         }
 
@@ -1108,6 +1267,508 @@ impl AccountSwitcherEngine {
     pub fn get_state(&self) -> Json {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         self.get_state_unlocked()
+    }
+
+    pub fn get_state_with_refresh(&self, force_refresh: bool) -> Json {
+        if self.config_bool("live_quota_enabled", true) && self.resolve_oauth_client().is_some() {
+            let wait = if force_refresh {
+                Duration::from_secs(6)
+            } else {
+                Duration::from_millis(INLINE_QUOTA_WAIT_MS)
+            };
+            self.refresh_quotas_if_stale(force_refresh, wait);
+        }
+        self.get_state()
+    }
+
+    fn persist_account_refresh_unlocked(
+        &self,
+        cache: &mut BTreeMap<String, BTreeMap<String, Json>>,
+        acc: &InternalAccount,
+        refreshed_token: Option<&BTreeMap<String, Json>>,
+        raw_quota: Option<&Json>,
+        quota_summary: Option<&Json>,
+        fetched_at: Option<i64>,
+    ) {
+        let entry = cache.entry(acc.id.clone()).or_default();
+        entry.insert("email".to_string(), Json::Str(acc.email.clone()));
+        if let Some(tok) = refreshed_token {
+            if let Some(at) = tok.get("access_token").and_then(Json::as_str) {
+                if !at.is_empty() {
+                    entry.insert("access_token".to_string(), Json::Str(at.to_string()));
+                }
+            }
+            if let Some(exp) = tok.get("expiry_timestamp").and_then(Json::as_i64_loose) {
+                if exp > 0 {
+                    entry.insert("expiry_timestamp".to_string(), Json::Int(exp));
+                }
+            }
+            if let Some(idt) = tok.get("id_token").and_then(Json::as_str) {
+                if !idt.is_empty() {
+                    entry.insert("id_token".to_string(), Json::Str(idt.to_string()));
+                }
+            }
+            if let Some(tt) = tok.get("token_type").and_then(Json::as_str) {
+                if !tt.is_empty() {
+                    entry.insert("token_type".to_string(), Json::Str(tt.to_string()));
+                }
+            }
+            if let Some(proj) = tok.get("project_id").and_then(Json::as_str) {
+                if !proj.is_empty() {
+                    entry.insert("project_id".to_string(), Json::Str(proj.to_string()));
+                }
+            }
+        }
+        if let Some(qs) = quota_summary {
+            entry.insert("quota_summary".to_string(), qs.clone());
+        }
+        if let Some(ts) = fetched_at {
+            entry.insert("quota_fetched_at".to_string(), Json::Int(ts));
+        }
+
+        // Also persist fresh token & quota to custom_accounts / antigravity_tools file when present
+        let sync_file = |path: &Path| {
+            let Some(mut data) = read_json_safe(path) else {
+                return;
+            };
+            let Some(root) = data.as_object_mut() else {
+                return;
+            };
+            let mut changed = false;
+            if let Some(tok) = refreshed_token {
+                let tok_entry = root
+                    .entry("token".to_string())
+                    .or_insert_with(|| Json::Object(BTreeMap::new()));
+                if let Some(tmap) = tok_entry.as_object_mut() {
+                    for k in [
+                        "access_token",
+                        "expiry_timestamp",
+                        "id_token",
+                        "token_type",
+                        "project_id",
+                    ] {
+                        if let Some(v) = tok.get(k) {
+                            tmap.insert(k.to_string(), v.clone());
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if let Some(rq) = raw_quota {
+                root.insert("quota".to_string(), rq.clone());
+                changed = true;
+            }
+            if changed {
+                let mode = file_mode(path).unwrap_or(0o600);
+                let _ = atomic_write_json(path, &data, if mode == 0 { 0o600 } else { mode });
+            }
+        };
+
+        if let Some(ref cid) = acc.custom_id {
+            if is_safe_id(cid) {
+                sync_file(&self.paths.custom_accounts_dir().join(format!("{cid}.json")));
+            }
+        }
+        if self.config_bool("sync_antigravity_tools", true) {
+            if let Some(ref tid) = acc.tools_id {
+                if is_safe_id(tid) {
+                    sync_file(&self.paths.tools_accounts_dir().join(format!("{tid}.json")));
+                }
+            }
+        }
+    }
+
+    fn ensure_fresh_token_outside_lock(
+        &self,
+        acc: &mut InternalAccount,
+        min_ttl_secs: i64,
+        timeout: Duration,
+    ) -> Result<bool, String> {
+        let now = now_secs();
+        let current_at = acc.token_str("access_token");
+        let current_exp = acc.token_i64("expiry_timestamp");
+        if !current_at.is_empty() && current_exp > now + min_ttl_secs {
+            return Ok(false);
+        }
+        let rt = acc.token_str("refresh_token");
+        if rt.is_empty() {
+            return Ok(false);
+        }
+        let Some((cid, csec)) = self.resolve_oauth_client() else {
+            return Ok(false);
+        };
+
+        match self.cloud.refresh_access_token(&cid, &csec, &rt, timeout) {
+            Ok(refreshed) => {
+                acc.token.insert(
+                    "access_token".to_string(),
+                    Json::Str(refreshed.access_token),
+                );
+                acc.token.insert(
+                    "expiry_timestamp".to_string(),
+                    Json::Int(refreshed.expiry_timestamp),
+                );
+                acc.token
+                    .insert("token_type".to_string(), Json::Str(refreshed.token_type));
+                if let Some(idt) = refreshed.id_token {
+                    acc.token.insert("id_token".to_string(), Json::Str(idt));
+                }
+                Ok(true)
+            }
+            Err(err) => {
+                // If token belongs to native Desktop OAuth client (`unauthorized_client`),
+                // language_server refreshes it natively; allow proceeding without error.
+                if err.contains("unauthorized_client") {
+                    return Ok(false);
+                }
+                // If existing access_token is still valid (>60s left), degrade gracefully.
+                if !current_at.is_empty() && current_exp > now + 60 {
+                    return Ok(false);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub fn refresh_quotas_if_stale(&self, force: bool, inline_wait: Duration) {
+        let Some((cid, csec)) = self.resolve_oauth_client() else {
+            return;
+        };
+
+        let stale_accounts: Vec<InternalAccount> = {
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let now = now_secs();
+            let ttl = self.quota_cache_ttl_secs();
+            let cache = self.load_live_cache();
+            self.merged_accounts()
+                .into_iter()
+                .filter(|acc| !acc.disabled && !acc.token_str("refresh_token").is_empty())
+                .filter(|acc| {
+                    if force {
+                        return true;
+                    }
+                    let ce = cache
+                        .get(&acc.id)
+                        .or_else(|| cache.get(&acc.email.to_ascii_lowercase()));
+                    let last_fetch = ce
+                        .and_then(|m| m.get("quota_fetched_at"))
+                        .and_then(Json::as_i64_loose)
+                        .unwrap_or(0);
+                    now - last_fetch >= ttl
+                })
+                .collect()
+        };
+
+        if stale_accounts.is_empty() {
+            return;
+        }
+
+        let (mtx, cv) = &*self.refresh_state;
+        {
+            let mut in_flight = mtx.lock().unwrap_or_else(|e| e.into_inner());
+            if *in_flight {
+                let _ = cv.wait_timeout(in_flight, inline_wait);
+                return;
+            }
+            *in_flight = true;
+        }
+
+        let engine_clone = self.clone();
+        thread::spawn(move || {
+            struct RefreshResult {
+                acc: InternalAccount,
+                token_updated: bool,
+                raw_quota: Option<Json>,
+                quota_summary: Option<Json>,
+                fetched_at: Option<i64>,
+            }
+
+            let results: Vec<RefreshResult> = thread::scope(|s| {
+                let mut handles = Vec::with_capacity(stale_accounts.len());
+                for mut acc in stale_accounts {
+                    let cloud = Arc::clone(&engine_clone.cloud);
+                    let cid_c = cid.clone();
+                    let csec_c = csec.clone();
+                    handles.push(s.spawn(move || {
+                        let now = now_secs();
+                        let mut token_updated = false;
+                        let need_tok = acc.token_str("access_token").is_empty()
+                            || acc.token_i64("expiry_timestamp") < now + QUOTA_TOKEN_MIN_TTL_SECS;
+                        if need_tok {
+                            let rt = acc.token_str("refresh_token");
+                            if let Ok(refreshed) = cloud.refresh_access_token(
+                                &cid_c,
+                                &csec_c,
+                                &rt,
+                                Duration::from_secs(4),
+                            ) {
+                                acc.token.insert(
+                                    "access_token".to_string(),
+                                    Json::Str(refreshed.access_token),
+                                );
+                                acc.token.insert(
+                                    "expiry_timestamp".to_string(),
+                                    Json::Int(refreshed.expiry_timestamp),
+                                );
+                                acc.token.insert(
+                                    "token_type".to_string(),
+                                    Json::Str(refreshed.token_type),
+                                );
+                                if let Some(idt) = refreshed.id_token {
+                                    acc.token.insert("id_token".to_string(), Json::Str(idt));
+                                }
+                                token_updated = true;
+                            }
+                        }
+
+                        let at = acc.token_str("access_token");
+                        let existing_tier = acc
+                            .quota
+                            .as_ref()
+                            .and_then(|q| q.get_str("tier"))
+                            .map(str::to_string);
+                        let proj_opt = {
+                            let p = acc.token_str("project_id");
+                            if p.is_empty() {
+                                None
+                            } else {
+                                Some(p)
+                            }
+                        };
+
+                        let mut raw_quota = None;
+                        let mut quota_summary = None;
+                        let mut fetched_at = None;
+                        if !at.is_empty() {
+                            if let Ok(qr) = cloud.fetch_quota_summary(
+                                &at,
+                                proj_opt.as_deref(),
+                                existing_tier.as_deref(),
+                                Duration::from_secs(4),
+                            ) {
+                                if let Some(p) = qr.project_id {
+                                    if acc.token_str("project_id").is_empty() {
+                                        acc.token.insert("project_id".to_string(), Json::Str(p));
+                                        token_updated = true;
+                                    }
+                                }
+                                quota_summary = summarize_quota(Some(&qr.raw_quota));
+                                raw_quota = Some(qr.raw_quota);
+                                fetched_at = Some(now_secs());
+                            }
+                        }
+
+                        RefreshResult {
+                            acc,
+                            token_updated,
+                            raw_quota,
+                            quota_summary,
+                            fetched_at,
+                        }
+                    }));
+                }
+                handles.into_iter().filter_map(|h| h.join().ok()).collect()
+            });
+
+            {
+                let _guard = engine_clone.lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut cache = engine_clone.load_live_cache();
+                let mut any_changed = false;
+                for item in results {
+                    if item.token_updated || item.quota_summary.is_some() {
+                        engine_clone.persist_account_refresh_unlocked(
+                            &mut cache,
+                            &item.acc,
+                            if item.token_updated {
+                                Some(&item.acc.token)
+                            } else {
+                                None
+                            },
+                            item.raw_quota.as_ref(),
+                            item.quota_summary.as_ref(),
+                            item.fetched_at,
+                        );
+                        any_changed = true;
+                    }
+                }
+                if any_changed {
+                    engine_clone.save_live_cache(&cache);
+                }
+            }
+
+            // Opportunistically keep the active keyring token fresh so a switched session
+            // never expires after 60 minutes.
+            let _ = engine_clone.refresh_active_keyring_token(false);
+
+            let (mtx_d, cv_d) = &*engine_clone.refresh_state;
+            let mut in_flight = mtx_d.lock().unwrap_or_else(|e| e.into_inner());
+            *in_flight = false;
+            cv_d.notify_all();
+        });
+
+        let (mtx_w, cv_w) = &*self.refresh_state;
+        let guard = mtx_w.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard && !inline_wait.is_zero() {
+            let _ = cv_w.wait_timeout_while(guard, inline_wait, |running| *running);
+        }
+    }
+
+    /// Silently refreshes the active GNOME Keyring `antigravity-unified` access token when
+    /// it expires within 25 minutes (without killing `language_server`), preventing 60-min logouts.
+    pub fn refresh_active_keyring_token(&self, force: bool) -> Result<bool, String> {
+        let Some((cid, csec)) = self.resolve_oauth_client() else {
+            return Ok(false);
+        };
+        let Some(mut kr) = self.read_keyring_unified() else {
+            return Ok(false);
+        };
+        let Some(tok_obj) = kr.get("token").and_then(Json::as_object) else {
+            return Ok(false);
+        };
+        let rt = tok_obj
+            .get("refresh_token")
+            .and_then(Json::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if rt.is_empty() {
+            return Ok(false);
+        }
+        let exp_str = tok_obj.get("expiry").and_then(Json::as_str).unwrap_or("");
+        let exp_epoch = parse_rfc3339_to_epoch(exp_str);
+        let now = now_secs();
+        if !force && exp_epoch > now + KEEPALIVE_TOKEN_MIN_TTL_SECS {
+            return Ok(false);
+        }
+
+        let refreshed =
+            match self
+                .cloud
+                .refresh_access_token(&cid, &csec, &rt, Duration::from_secs(5))
+            {
+                Ok(r) => r,
+                Err(e) if e.contains("unauthorized_client") => {
+                    // Native Desktop OAuth token: language_server refreshes it natively.
+                    return Ok(false);
+                }
+                Err(e) => return Err(e),
+            };
+
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        // Re-check keyring under lock so we never clobber a concurrent account switch
+        let Some(current_kr) = self.read_keyring_unified() else {
+            return Ok(false);
+        };
+        let current_rt = current_kr
+            .get("token")
+            .and_then(Json::as_object)
+            .and_then(|t| t.get("refresh_token"))
+            .and_then(Json::as_str)
+            .unwrap_or("")
+            .trim();
+        if current_rt != rt {
+            return Ok(false);
+        }
+
+        let expiry_rfc3339 = format_rfc3339_from_epoch(refreshed.expiry_timestamp);
+        let new_tok_obj = Json::object([
+            ("access_token", Json::Str(refreshed.access_token.clone())),
+            ("token_type", Json::Str(refreshed.token_type.clone())),
+            ("refresh_token", Json::Str(rt.clone())),
+            ("expiry", Json::Str(expiry_rfc3339)),
+        ]);
+        kr = current_kr;
+        kr.insert("token".to_string(), new_tok_obj);
+        kr.insert("writer_id".to_string(), Json::Str(uuid_v4()));
+
+        let label = format!("Password for '{KEYRING_UNIFIED_USERNAME}' on '{KEYRING_SERVICE}'");
+        self.keyring.store(
+            &label,
+            KEYRING_SERVICE,
+            KEYRING_UNIFIED_USERNAME,
+            &Json::Object(kr.clone()).to_compact_string(),
+        )?;
+
+        // Also update live_cache + account file for the matching email
+        let kr_email = kr
+            .get("id_token_email")
+            .and_then(Json::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !kr_email.is_empty() {
+            let accounts = self.merged_accounts();
+            if let Some(mut acc) = accounts
+                .into_iter()
+                .find(|a| a.email.eq_ignore_ascii_case(&kr_email))
+            {
+                acc.token.insert(
+                    "access_token".to_string(),
+                    Json::Str(refreshed.access_token),
+                );
+                acc.token.insert(
+                    "expiry_timestamp".to_string(),
+                    Json::Int(refreshed.expiry_timestamp),
+                );
+                acc.token
+                    .insert("token_type".to_string(), Json::Str(refreshed.token_type));
+                if let Some(idt) = refreshed.id_token {
+                    acc.token.insert("id_token".to_string(), Json::Str(idt));
+                }
+                let mut cache = self.load_live_cache();
+                self.persist_account_refresh_unlocked(
+                    &mut cache,
+                    &acc,
+                    Some(&acc.token),
+                    None,
+                    None,
+                    None,
+                );
+                self.save_live_cache(&cache);
+            }
+        }
+
+        Ok(true)
+    }
+
+    /// Clones accounts from `~/.antigravity_tools/accounts/` into standalone
+    /// `~/.config/ag-switcher/custom_accounts/` preserving exact IDs, tokens, and project_ids,
+    /// so `ag-switcher` keeps working identically even if Antigravity Tools is uninstalled.
+    pub fn import_tools_accounts(&self) -> Result<usize, EngineError> {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let tools = self.load_tools_accounts();
+        let mut imported = 0usize;
+        for acc in tools {
+            if !is_safe_id(&acc.id) || !acc.has_credentials() {
+                continue;
+            }
+            let detail_path = self
+                .paths
+                .tools_accounts_dir()
+                .join(format!("{}.json", acc.id));
+            let raw_quota = read_json_safe(&detail_path).and_then(|d| d.get("quota").cloned());
+
+            let dst = self
+                .paths
+                .custom_accounts_dir()
+                .join(format!("{}.json", acc.id));
+            let mut root = BTreeMap::new();
+            root.insert("id".to_string(), Json::Str(acc.id.clone()));
+            root.insert("email".to_string(), Json::Str(acc.email.clone()));
+            root.insert("name".to_string(), Json::Str(acc.name.clone()));
+            root.insert("source".to_string(), Json::Str("standalone".to_string()));
+            root.insert("created_at".to_string(), Json::Int(acc.created_at));
+            root.insert("last_used".to_string(), Json::Int(acc.last_used));
+            root.insert("token_updated_at".to_string(), Json::Int(now_secs()));
+            root.insert("disabled".to_string(), Json::Bool(acc.disabled));
+            root.insert("token".to_string(), Json::Object(acc.token.clone()));
+            if let Some(q) = raw_quota {
+                root.insert("quota".to_string(), q);
+            }
+            atomic_write_json(&dst, &Json::Object(root), 0o600).map_err(EngineError::Internal)?;
+            imported += 1;
+        }
+        Ok(imported)
     }
 
     fn find_account_unlocked(&self, identifier: &str) -> Option<InternalAccount> {
@@ -1396,39 +2057,27 @@ impl AccountSwitcherEngine {
         Ok(targets_updated)
     }
 
-    fn switch_account_unlocked(
+    fn switch_resolved_target_unlocked(
         &self,
-        identifier: &str,
-        mode_opt: Option<&str>,
+        target: &InternalAccount,
+        effective_mode: &str,
+        token_refreshed: bool,
     ) -> Result<Json, EngineError> {
-        let target = self
-            .find_account_unlocked(identifier)
-            .ok_or_else(|| EngineError::NotFound(format!("Аккаунт не найден: {identifier}")))?;
-        if target.disabled {
-            return Err(EngineError::BadRequest(format!(
-                "Аккаунт отключён: {}",
-                target.email
-            )));
-        }
-        if !target.has_credentials() {
-            return Err(EngineError::BadRequest(
-                "У этого аккаунта нет сохранённых токенов на ноуте. Войдите в него в Antigravity и нажмите «Захватить текущий» или добавьте аккаунт в Antigravity Tools.".to_string(),
-            ));
+        if token_refreshed {
+            let mut cache = self.load_live_cache();
+            self.persist_account_refresh_unlocked(
+                &mut cache,
+                target,
+                Some(&target.token),
+                None,
+                None,
+                None,
+            );
+            self.save_live_cache(&cache);
         }
 
-        let effective_mode = mode_opt
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| self.config_switch_mode())
-            .to_ascii_lowercase();
-        if effective_mode != "hot" && effective_mode != "credentials_only" {
-            return Err(EngineError::BadRequest(format!(
-                "Неизвестный режим переключения: {effective_mode}"
-            )));
-        }
-
-        // 1. Pre-kill credential write (fresh unique writer_id)
-        let targets_updated = self.write_credentials_unlocked(&target, false)?;
+        // 1. Pre-kill credential write (fresh unique writer_id + fresh OAuth access_token)
+        let targets_updated = self.write_credentials_unlocked(target, false)?;
 
         // 2. Hot switch language_server subprocesses if Antigravity Desktop is running
         let procs = self.processes.find_antigravity_processes();
@@ -1441,7 +2090,7 @@ impl AccountSwitcherEngine {
                 .processes
                 .terminate_pids(&procs.language_server, Duration::from_secs(2));
             // Post-kill keyring re-assert with a new unique writer_id
-            let _ = self.write_credentials_unlocked(&target, true);
+            let _ = self.write_credentials_unlocked(target, true);
             respawned_pids = self
                 .processes
                 .wait_for_respawn(&terminated_pids, Duration::from_millis(2500));
@@ -1456,8 +2105,9 @@ impl AccountSwitcherEngine {
                     ("accountId", Json::Str(target.id.clone())),
                     ("email", Json::Str(target.email.clone())),
                     ("maskedEmail", Json::Str(mask_email(&target.email))),
-                    ("mode", Json::Str(effective_mode)),
+                    ("mode", Json::Str(effective_mode.to_string())),
                     ("hotSwitched", Json::Bool(hot_switched)),
+                    ("tokenRefreshed", Json::Bool(token_refreshed)),
                     (
                         "terminatedPids",
                         Json::Array(
@@ -1491,53 +2141,109 @@ impl AccountSwitcherEngine {
         identifier: &str,
         mode_opt: Option<&str>,
     ) -> Result<Json, EngineError> {
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.switch_account_unlocked(identifier, mode_opt)
+        let effective_mode = mode_opt
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.config_switch_mode())
+            .to_ascii_lowercase();
+        if effective_mode != "hot" && effective_mode != "credentials_only" {
+            return Err(EngineError::BadRequest(format!(
+                "Неизвестный режим переключения: {effective_mode}"
+            )));
+        }
+
+        let mut target = {
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let t = self
+                .find_account_unlocked(identifier)
+                .ok_or_else(|| EngineError::NotFound(format!("Аккаунт не найден: {identifier}")))?;
+            if t.disabled {
+                return Err(EngineError::BadRequest(format!(
+                    "Аккаунт отключён: {}",
+                    t.email
+                )));
+            }
+            if !t.has_credentials() {
+                return Err(EngineError::BadRequest(
+                    "У этого аккаунта нет сохранённых токенов. Войдите в него в Antigravity и нажмите «Захватить текущий».".to_string(),
+                ));
+            }
+            t
+        };
+
+        // Always refresh expiring/expired OAuth access_token BEFORE writing to GNOME Keyring
+        // so Antigravity Desktop 2.41+ never rejects a stale token and kicks to /onboarding?login=true!
+        let token_refreshed = self
+            .ensure_fresh_token_outside_lock(
+                &mut target,
+                SWITCH_TOKEN_MIN_TTL_SECS,
+                Duration::from_secs(5),
+            )
+            .map_err(|e| {
+                EngineError::Internal(format!(
+                    "Не удалось обновить OAuth-токен перед переключением: {e}"
+                ))
+            })?;
+
+        let result = {
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.switch_resolved_target_unlocked(&target, &effective_mode, token_refreshed)?
+        };
+
+        // Kick off non-blocking background quota refresh if stale (0ms added to switch latency)
+        if self.config_bool("live_quota_enabled", true) && self.resolve_oauth_client().is_some() {
+            self.refresh_quotas_if_stale(false, Duration::ZERO);
+        }
+
+        Ok(result)
     }
 
     pub fn switch_next(&self, mode_opt: Option<&str>) -> Result<Json, EngineError> {
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let state = self.get_state_unlocked();
-        let accounts = state
-            .get("accounts")
-            .and_then(Json::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let next_id = {
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let state = self.get_state_unlocked();
+            let accounts = state
+                .get("accounts")
+                .and_then(Json::as_array)
+                .cloned()
+                .unwrap_or_default();
 
-        let mut eligible: Vec<String> = accounts
-            .iter()
-            .filter(|a| {
-                a.get_bool("pinned").unwrap_or(false)
-                    && a.get_bool("hasCredentials").unwrap_or(false)
-                    && !a.get_bool("disabled").unwrap_or(false)
-            })
-            .filter_map(|a| a.get_str("id").map(str::to_string))
-            .collect();
-
-        if eligible.is_empty() {
-            eligible = accounts
+            let mut eligible: Vec<String> = accounts
                 .iter()
                 .filter(|a| {
-                    a.get_bool("hasCredentials").unwrap_or(false)
+                    a.get_bool("pinned").unwrap_or(false)
+                        && a.get_bool("hasCredentials").unwrap_or(false)
                         && !a.get_bool("disabled").unwrap_or(false)
                 })
                 .filter_map(|a| a.get_str("id").map(str::to_string))
                 .collect();
-        }
 
-        if eligible.is_empty() {
-            return Err(EngineError::BadRequest(
-                "Нет доступных аккаунтов с токенами для переключения.".to_string(),
-            ));
-        }
+            if eligible.is_empty() {
+                eligible = accounts
+                    .iter()
+                    .filter(|a| {
+                        a.get_bool("hasCredentials").unwrap_or(false)
+                            && !a.get_bool("disabled").unwrap_or(false)
+                    })
+                    .filter_map(|a| a.get_str("id").map(str::to_string))
+                    .collect();
+            }
 
-        let active_id = state.get_str("activeAccountId");
-        let next_idx = match active_id.and_then(|aid| eligible.iter().position(|id| id == aid)) {
-            Some(idx) => (idx + 1) % eligible.len(),
-            None => 0,
+            if eligible.is_empty() {
+                return Err(EngineError::BadRequest(
+                    "Нет доступных аккаунтов с токенами для переключения.".to_string(),
+                ));
+            }
+
+            let active_id = state.get_str("activeAccountId");
+            let next_idx = match active_id.and_then(|aid| eligible.iter().position(|id| id == aid))
+            {
+                Some(idx) => (idx + 1) % eligible.len(),
+                None => 0,
+            };
+            eligible[next_idx].clone()
         };
-        let next_id = eligible[next_idx].clone();
-        self.switch_account_unlocked(&next_id, mode_opt)
+        self.switch_account(&next_id, mode_opt)
     }
 
     pub fn capture_current_account(

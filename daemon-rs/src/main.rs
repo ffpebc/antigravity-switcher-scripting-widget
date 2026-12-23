@@ -5,6 +5,7 @@ mod backends;
 mod engine;
 mod http;
 mod json;
+mod oauth;
 mod sys;
 
 use engine::{AccountSwitcherEngine, DaemonPaths, VERSION};
@@ -22,10 +23,13 @@ fn print_help() {
 Использование:
   ag-switcher [serve] [--host 0.0.0.0] [--port 8745] [--idle-exit 60] [--config-dir DIR]
   ag-switcher pair [--config-dir DIR]
-  ag-switcher status [--json] [--config-dir DIR]
+  ag-switcher status [--json] [--refresh] [--config-dir DIR]
   ag-switcher switch <id|email> [--mode hot|credentials_only] [--config-dir DIR]
   ag-switcher next [--mode hot|credentials_only] [--config-dir DIR]
   ag-switcher capture [--alias ИМЯ] [--config-dir DIR]
+  ag-switcher refresh-quotas [--json] [--config-dir DIR]
+  ag-switcher refresh-active [--force] [--config-dir DIR]
+  ag-switcher import-tools [--config-dir DIR]
   ag-switcher --check | --print-pair | --version"
     );
 }
@@ -64,8 +68,8 @@ fn cmd_pair(engine: &AccountSwitcherEngine) {
     println!("Вставьте верхнюю строку целиком в поле «Быстрая настройка» в скрипте AntigravitySwitcher на iPhone.");
 }
 
-fn cmd_status(engine: &AccountSwitcherEngine, as_json: bool) {
-    let state = engine.get_state();
+fn cmd_status(engine: &AccountSwitcherEngine, as_json: bool, force_refresh: bool) {
+    let state = engine.get_state_with_refresh(force_refresh);
     if as_json {
         println!("{}", state.to_pretty_string());
         return;
@@ -158,6 +162,8 @@ fn run_main() -> Result<(), String> {
     let mut mode_override: Option<String> = None;
     let mut alias_override: Option<String> = None;
     let mut as_json = false;
+    let mut flag_refresh = false;
+    let mut flag_force = false;
     let mut flag_check = false;
     let mut flag_print_pair = false;
 
@@ -176,6 +182,8 @@ fn run_main() -> Result<(), String> {
             "--check" => flag_check = true,
             "--print-pair" => flag_print_pair = true,
             "--json" => as_json = true,
+            "--refresh" => flag_refresh = true,
+            "--force" => flag_force = true,
             "--config-dir" => {
                 i += 1;
                 let val = args
@@ -230,7 +238,15 @@ fn run_main() -> Result<(), String> {
                 if command.is_none()
                     && matches!(
                         other,
-                        "serve" | "pair" | "status" | "switch" | "next" | "capture"
+                        "serve"
+                            | "pair"
+                            | "status"
+                            | "switch"
+                            | "next"
+                            | "capture"
+                            | "refresh-quotas"
+                            | "refresh-active"
+                            | "import-tools"
                     )
                 {
                     command = Some(other.to_string());
@@ -260,7 +276,26 @@ fn run_main() -> Result<(), String> {
             Ok(())
         }
         "status" => {
-            cmd_status(&engine, as_json);
+            cmd_status(&engine, as_json, flag_refresh);
+            Ok(())
+        }
+        "refresh-quotas" => {
+            engine.refresh_quotas_if_stale(true, std::time::Duration::from_secs(10));
+            cmd_status(&engine, as_json, false);
+            Ok(())
+        }
+        "refresh-active" => {
+            let refreshed = engine.refresh_active_keyring_token(flag_force)?;
+            if refreshed {
+                println!("Активный OAuth-токен в GNOME Keyring обновлён.");
+            }
+            Ok(())
+        }
+        "import-tools" => {
+            let count = engine
+                .import_tools_accounts()
+                .map_err(|e| e.message().to_string())?;
+            println!("Импортировано аккаунтов в автономное хранилище: {count}");
             Ok(())
         }
         "switch" => {
@@ -1040,6 +1075,278 @@ mod tests {
         serve_listener(listener, engine, 1, None).unwrap();
         assert!(started.elapsed() >= Duration::from_millis(900));
         assert!(started.elapsed() < Duration::from_secs(4));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    struct MockCloud {
+        refresh_calls: Arc<Mutex<Vec<String>>>,
+        quota_calls: Arc<Mutex<Vec<String>>>,
+        fail_unauthorized_rt: Option<String>,
+    }
+
+    impl super::oauth::CloudBackend for MockCloud {
+        fn refresh_access_token(
+            &self,
+            _client_id: &str,
+            _client_secret: &str,
+            refresh_token: &str,
+            _timeout: Duration,
+        ) -> Result<super::oauth::RefreshedToken, String> {
+            self.refresh_calls
+                .lock()
+                .unwrap()
+                .push(refresh_token.to_string());
+            if self.fail_unauthorized_rt.as_deref() == Some(refresh_token) {
+                return Err("unauthorized_client (HTTP 401)".to_string());
+            }
+            let now = super::sys::now_secs();
+            Ok(super::oauth::RefreshedToken {
+                access_token: format!("ya29.fresh.{refresh_token}"),
+                expiry_timestamp: now + 3599,
+                id_token: Some("eyJ.fresh.id".to_string()),
+                token_type: "Bearer".to_string(),
+            })
+        }
+
+        fn fetch_quota_summary(
+            &self,
+            access_token: &str,
+            project_id: Option<&str>,
+            existing_tier: Option<&str>,
+            _timeout: Duration,
+        ) -> Result<super::oauth::LiveQuotaResult, String> {
+            self.quota_calls
+                .lock()
+                .unwrap()
+                .push(access_token.to_string());
+            let raw = json::parse(
+                r#"{
+                  "groups": [
+                    {
+                      "displayName": "Gemini Models",
+                      "buckets": [
+                        {"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.71, "resetTime": "2026-12-27T09:00:00Z"},
+                        {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.93, "resetTime": "2026-12-24T04:00:00Z"}
+                      ]
+                    },
+                    {
+                      "displayName": "Claude and GPT models",
+                      "buckets": [
+                        {"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1.0}
+                      ]
+                    }
+                  ]
+                }"#,
+            )
+            .unwrap();
+            let normalized = super::oauth::normalize_quota_summary_response(
+                &raw,
+                existing_tier.or(Some("PRO")),
+                super::sys::now_secs(),
+            )
+            .unwrap();
+            Ok(super::oauth::LiveQuotaResult {
+                raw_quota: normalized,
+                project_id: project_id
+                    .map(str::to_string)
+                    .or_else(|| Some("proj-mock".to_string())),
+            })
+        }
+    }
+
+    #[test]
+    fn switch_refreshes_expired_token_and_live_quota_updates_standalone() {
+        let root = std::env::temp_dir().join(format!("ag-switcher-rs-cloud-{}", random_hex(6)));
+        let paths = DaemonPaths {
+            config_dir: root.join("cfg"),
+            antigravity_tools_dir: root.join("tools"),
+            antigravity_config_dir: root.join("agcfg"),
+            gemini_dir: root.join("gemini"),
+        };
+        fs::create_dir_all(paths.tools_accounts_dir()).unwrap();
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        fs::write(
+            paths.config_file(),
+            r#"{
+              "port": 8745,
+              "auth_token": "test-token-1234567890abcd",
+              "oauth_client_id": "mock-client-id",
+              "oauth_client_secret": "mock-client-secret",
+              "quota_cache_ttl_secs": 180
+            }"#,
+        )
+        .unwrap();
+        // Account with EXPIRED access_token (10 hours ago) and stale 0% quota
+        let expired_ts = super::sys::now_secs() - 36_000;
+        fs::write(
+            paths.tools_accounts_dir().join("acc-exp.json"),
+            format!(
+                r#"{{
+                  "id": "acc-exp",
+                  "email": "exp@example.com",
+                  "name": "Expired",
+                  "token": {{
+                    "access_token": "ya29.stale.dead",
+                    "refresh_token": "1//rt-exp",
+                    "token_type": "Bearer",
+                    "expiry_timestamp": {expired_ts},
+                    "project_id": "proj-123"
+                  }},
+                  "quota": {{
+                    "subscription_tier": "PRO",
+                    "last_updated": 1000,
+                    "quota_groups": [
+                      {{
+                        "display_name": "Gemini Models",
+                        "buckets": [
+                          {{"bucket_id": "gemini-5h", "window": "5h", "remaining_fraction": 0.0}},
+                          {{"bucket_id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.10}}
+                        ]
+                      }}
+                    ]
+                  }}
+                }}"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            paths.tools_index_file(),
+            r#"{"version":"2.0","accounts":[{"id":"acc-exp","email":"exp@example.com","name":"Expired"}]}"#,
+        )
+        .unwrap();
+
+        let kr = MockKeyring::new();
+        let kr_store = Arc::clone(&kr.data);
+        let refresh_calls = Arc::new(Mutex::new(Vec::new()));
+        let quota_calls = Arc::new(Mutex::new(Vec::new()));
+        let cloud = MockCloud {
+            refresh_calls: Arc::clone(&refresh_calls),
+            quota_calls: Arc::clone(&quota_calls),
+            fail_unauthorized_rt: Some("1//rt-native-desktop".to_string()),
+        };
+
+        let engine = AccountSwitcherEngine::with_all_backends(
+            paths.clone(),
+            Box::new(kr),
+            Box::new(MockProcess {
+                desktop: Arc::new(Mutex::new(vec![])),
+                ls: Arc::new(Mutex::new(vec![])),
+                clobber_keyring: None,
+            }),
+            Box::new(cloud),
+        )
+        .unwrap();
+
+        // 1. Import tools accounts into standalone storage & DELETE ~/.antigravity_tools!
+        let imported = engine.import_tools_accounts().unwrap();
+        assert_eq!(imported, 1);
+        fs::remove_dir_all(&paths.antigravity_tools_dir).unwrap();
+
+        // 2. Switch account MUST refresh expired access_token BEFORE writing GNOME Keyring!
+        let sw = engine.switch_account("acc-exp", Some("hot")).unwrap();
+        assert_eq!(
+            sw.get("switched")
+                .and_then(|s| s.get_bool("tokenRefreshed")),
+            Some(true)
+        );
+        let kr_val = kr_store
+            .lock()
+            .unwrap()
+            .get(&("gemini".to_string(), "antigravity-unified".to_string()))
+            .cloned()
+            .unwrap();
+        let kr_json = json::parse(&kr_val).unwrap();
+        assert_eq!(
+            kr_json.get("token").and_then(|t| t.get_str("access_token")),
+            Some("ya29.fresh.1//rt-exp")
+        );
+        let kr_exp = super::sys::parse_rfc3339_to_epoch(
+            kr_json
+                .get("token")
+                .and_then(|t| t.get_str("expiry"))
+                .unwrap(),
+        );
+        assert!(
+            kr_exp > super::sys::now_secs() + 3000,
+            "Keyring expiry must be fresh (~1h in future)"
+        );
+
+        // 3. Direct live quota refresh updates 5h/7d to 93%/71% even with ~/.antigravity_tools deleted!
+        let st = engine.get_state_with_refresh(true);
+        let acc0 = &st.get("accounts").unwrap().as_array().unwrap()[0];
+        let q = acc0.get("quota").unwrap();
+        assert_eq!(q.get_i64("fiveHourPercent"), Some(93));
+        assert_eq!(q.get_i64("weeklyPercent"), Some(71));
+        assert_eq!(q.get_i64("claudePercent"), Some(100));
+        assert!(paths.live_cache_file().exists());
+
+        // 4. Keepalive silently refreshes an expiring enterprise keyring token without killing LS,
+        //    and gracefully skips native Desktop tokens (`unauthorized_client`).
+        let expiring_kr = Json::object([
+            (
+                "token",
+                Json::object([
+                    ("access_token", Json::Str("ya29.almost.expired".to_string())),
+                    ("token_type", Json::Str("Bearer".to_string())),
+                    ("refresh_token", Json::Str("1//rt-exp".to_string())),
+                    (
+                        "expiry",
+                        Json::Str(super::sys::format_rfc3339_from_epoch(
+                            super::sys::now_secs() + 300,
+                        )),
+                    ),
+                ]),
+            ),
+            ("auth_method", Json::Str("consumer".to_string())),
+            ("unified", Json::Bool(true)),
+            ("id_token_email", Json::Str("exp@example.com".to_string())),
+            ("writer_id", Json::Str("old-writer".to_string())),
+        ]);
+        kr_store.lock().unwrap().insert(
+            ("gemini".to_string(), "antigravity-unified".to_string()),
+            expiring_kr.to_compact_string(),
+        );
+        assert!(engine.refresh_active_keyring_token(false).unwrap());
+        let updated_kr = json::parse(
+            kr_store
+                .lock()
+                .unwrap()
+                .get(&("gemini".to_string(), "antigravity-unified".to_string()))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_ne!(updated_kr.get_str("writer_id"), Some("old-writer"));
+        assert_eq!(
+            updated_kr
+                .get("token")
+                .and_then(|t| t.get_str("access_token")),
+            Some("ya29.fresh.1//rt-exp")
+        );
+
+        // Native Desktop token (`unauthorized_client`) must return Ok(false) cleanly
+        let native_kr = Json::object([
+            (
+                "token",
+                Json::object([
+                    ("access_token", Json::Str("ya29.native".to_string())),
+                    ("token_type", Json::Str("Bearer".to_string())),
+                    (
+                        "refresh_token",
+                        Json::Str("1//rt-native-desktop".to_string()),
+                    ),
+                    ("expiry", Json::Str("2020-01-01T00:00:00Z".to_string())),
+                ]),
+            ),
+            ("auth_method", Json::Str("consumer".to_string())),
+            ("unified", Json::Bool(true)),
+            ("id_token_email", Json::Str("exp@example.com".to_string())),
+        ]);
+        kr_store.lock().unwrap().insert(
+            ("gemini".to_string(), "antigravity-unified".to_string()),
+            native_kr.to_compact_string(),
+        );
+        assert!(!engine.refresh_active_keyring_token(false).unwrap());
+
         let _ = fs::remove_dir_all(&root);
     }
 }

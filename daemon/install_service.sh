@@ -11,6 +11,8 @@ RUST_BIN="${LOCAL_BIN}/ag-switcher"
 SERVICE_DIR="${HOME}/.config/systemd/user"
 SERVICE_FILE="${SERVICE_DIR}/ag-switcher.service"
 SOCKET_FILE="${SERVICE_DIR}/ag-switcher.socket"
+KEEPALIVE_SERVICE="${SERVICE_DIR}/ag-switcher-keepalive.service"
+KEEPALIVE_TIMER="${SERVICE_DIR}/ag-switcher-keepalive.timer"
 
 MODE="socket" # "socket" (0 KB RAM idle via systemd socket activation) | "always-on"
 USE_BACKEND="auto" # "auto" | "rust" | "python"
@@ -132,8 +134,32 @@ ExecStart="${RUST_BIN}" serve --idle-exit ${IDLE_EXIT_SECS}
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
 EOF
 
+  cat > "${KEEPALIVE_SERVICE}" <<EOF
+[Unit]
+Description=Antigravity Switcher Active Token Keepalive (oneshot)
+After=network-online.target graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart="${RUST_BIN}" refresh-active
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
+EOF
+
+  cat > "${KEEPALIVE_TIMER}" <<EOF
+[Unit]
+Description=Keep active Antigravity Desktop OAuth token fresh (0 KB RAM idle)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=20min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+
   systemctl --user daemon-reload
-  systemctl --user enable --now ag-switcher.socket
+  systemctl --user enable --now ag-switcher.socket ag-switcher-keepalive.timer
 else
   rm -f "${SOCKET_FILE}"
   if [[ "${USE_BACKEND}" == "rust" ]]; then

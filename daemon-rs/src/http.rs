@@ -53,7 +53,10 @@ pub fn serve_listener(
             }
         }
 
-        if idle_exit_secs > 0 && active.load(Ordering::SeqCst) == 0 {
+        if idle_exit_secs > 0
+            && active.load(Ordering::SeqCst) == 0
+            && !engine.is_refresh_in_flight()
+        {
             let elapsed = now_ms() - last_activity_ms.load(Ordering::SeqCst);
             if elapsed >= idle_ms {
                 break;
@@ -101,6 +104,7 @@ pub fn serve_listener(
 struct ParsedRequest {
     method: String,
     path: String,
+    query: String,
     headers: BTreeMap<String, String>,
     body: Vec<u8>,
 }
@@ -191,10 +195,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<Option<ParsedRequest>, (u
         }
     }
 
-    let path_only = raw_target
-        .split_once('?')
-        .map(|(p, _)| p)
-        .unwrap_or(raw_target);
+    let (path_only, query_only) = raw_target.split_once('?').unwrap_or((raw_target, ""));
     let trimmed = path_only.trim_end_matches('/');
     let path = if trimmed.is_empty() {
         "/".to_string()
@@ -205,6 +206,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<Option<ParsedRequest>, (u
     Ok(Some(ParsedRequest {
         method,
         path,
+        query: query_only.to_string(),
         headers,
         body,
     }))
@@ -312,7 +314,15 @@ fn dispatch_request(req: &ParsedRequest, engine: &AccountSwitcherEngine) -> (u16
 
     match req.method.as_str() {
         "GET" => match path {
-            "/api/state" | "/api/accounts" => (200, engine.get_state()),
+            "/api/state" | "/api/accounts" => {
+                let force_refresh = req.query.split('&').any(|pair| {
+                    matches!(
+                        pair,
+                        "refresh=1" | "refresh=true" | "force=1" | "force=true"
+                    )
+                });
+                (200, engine.get_state_with_refresh(force_refresh))
+            }
             _ => (
                 404,
                 Json::object([
