@@ -1,0 +1,19 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "jsx": "preserve",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "lib": ["ES2022"]
+  },
+  "include": [
+    "./scripting.d.ts",
+    "../client.ts",
+    "../app_intents.tsx",
+    "../widget.tsx",
+    "../index.tsx"
+  ]
+}
