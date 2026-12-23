@@ -1835,15 +1835,28 @@ impl AccountSwitcherEngine {
         let host_name = hostname();
         let port = self.config_port();
         let token = self.auth_token().to_string();
+        let public_url = self
+            .config
+            .get("public_url")
+            .and_then(Json::as_str)
+            .map(|s| s.trim().trim_end_matches('/'))
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_default();
         let ips = detect_lan_ips();
         let mdns_url = format!("http://{host_name}.local:{port}");
         let ip_urls: Vec<String> = ips.iter().map(|ip| format!("http://{ip}:{port}")).collect();
 
-        let primary = ip_urls.first().cloned().unwrap_or_else(|| mdns_url.clone());
-        let fallback = if !ip_urls.is_empty() && !host_name.is_empty() {
-            mdns_url.clone()
+        let (primary, fallback) = if !public_url.is_empty() {
+            (public_url.clone(), String::new())
         } else {
-            String::new()
+            let p = ip_urls.first().cloned().unwrap_or_else(|| mdns_url.clone());
+            let f = if !ip_urls.is_empty() && !host_name.is_empty() {
+                mdns_url.clone()
+            } else {
+                String::new()
+            };
+            (p, f)
         };
 
         let q_token = percent_encode(&token, "");
@@ -1856,6 +1869,14 @@ impl AccountSwitcherEngine {
             ("hostname", Json::Str(host_name)),
             ("port", Json::Int(port as i64)),
             ("token", Json::Str(token)),
+            (
+                "publicUrl",
+                if public_url.is_empty() {
+                    Json::Null
+                } else {
+                    Json::Str(public_url)
+                },
+            ),
             ("mdnsUrl", Json::Str(mdns_url)),
             (
                 "ipUrls",

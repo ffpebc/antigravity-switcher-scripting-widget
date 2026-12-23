@@ -657,6 +657,24 @@ async function fetchDaemonOnce<T extends { ok?: boolean; error?: string }>(
         }
       }
 
+      const isProxyOffline =
+        res.status === 502 ||
+        res.status === 503 ||
+        res.status === 504 ||
+        res.status === 530 ||
+        Boolean((parsed as { offline?: boolean } | null)?.offline)
+
+      if (isProxyOffline) {
+        return {
+          ok: false,
+          status: res.status,
+          offline: true,
+          error: parsed?.error || "Ноут выключен",
+          latencyMs,
+          baseUrl,
+        }
+      }
+
       if (!res.ok || !parsed || parsed.ok === false) {
         return {
           ok: false,

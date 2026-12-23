@@ -33,6 +33,7 @@ fn print_help() {
 fn cmd_pair(engine: &AccountSwitcherEngine) {
     let info = engine.pairing_info();
     let pair_url = info.get_str("pairUrl").unwrap_or("");
+    let public_url = info.get_str("publicUrl");
     let mdns_url = info.get_str("mdnsUrl").unwrap_or("");
     let port = info.get_i64("port").unwrap_or(8745);
     let token = info.get_str("token").unwrap_or("");
@@ -46,6 +47,9 @@ fn cmd_pair(engine: &AccountSwitcherEngine) {
     println!();
     println!("{pair_url}");
     println!();
+    if let Some(pub_url) = public_url {
+        println!("HTTPS адрес:  {pub_url}");
+    }
     println!("mDNS адрес:   {mdns_url}");
     if !ip_urls.is_empty() {
         println!("LAN IP адрес: {}", ip_urls.join(", "));

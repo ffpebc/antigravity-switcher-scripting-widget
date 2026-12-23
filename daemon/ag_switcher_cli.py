@@ -18,6 +18,8 @@ def cmd_pair(engine: AccountSwitcherEngine) -> int:
     print()
     print(info["pairUrl"])
     print()
+    if info.get("publicUrl"):
+        print(f"HTTPS адрес:  {info['publicUrl']}")
     print(f"mDNS адрес:   {info['mdnsUrl']}")
     if info["ipUrls"]:
         print(f"LAN IP адрес: {', '.join(info['ipUrls'])}")

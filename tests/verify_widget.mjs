@@ -892,6 +892,35 @@ try {
   assert.equal(rejectedPatch.lastActionOk, false)
   assert.equal(rejectedPatch.accounts.find((a) => a.id === "a2").alias, "НовыйОнлайн")
 
+  // Test I: VPS reverse-proxy HTTP 503 {"ok":false,"offline":true} cleanly marks laptopOnline=false immediately
+  const vpsOfflineSrv = http.createServer((_req, res) => {
+    const body = JSON.stringify({ ok: false, offline: true, error: "Ноут выключен или недоступен" })
+    res.writeHead(503, { "Content-Type": "application/json; charset=utf-8" })
+    res.end(body)
+  })
+  await new Promise((resolve) => vpsOfflineSrv.listen(0, "127.0.0.1", resolve))
+  const vpsPort = vpsOfflineSrv.address().port
+  try {
+    client.saveSettings({
+      ...client.loadSettings(),
+      primaryUrl: `http://127.0.0.1:${vpsPort}/ag-switch`,
+      fallbackUrl: "",
+      authToken: readyInfo.token,
+    })
+    const t0 = Date.now()
+    const vpsOffSync = await client.syncFromLaptop({ force: true })
+    assert.equal(vpsOffSync.laptopOnline, false)
+    assert.equal(vpsOffSync.antigravityRunning, false)
+    assert.equal(vpsOffSync.lastActionOk, false)
+    assert.ok(Date.now() - t0 < 500, "VPS 503 offline detection should be instantaneous")
+
+    const vpsOffSwitch = await client.switchAccountRemote("a1")
+    assert.equal(vpsOffSwitch.laptopOnline, false)
+    assert.equal(vpsOffSwitch.lastActionOk, false)
+  } finally {
+    await new Promise((resolve) => vpsOfflineSrv.close(resolve))
+  }
+
   console.log("ALL E2E WIDGET CLIENT TESTS PASSED!")
 } finally {
   await Promise.allSettled([

@@ -1283,12 +1283,17 @@ class AccountSwitcherEngine:
         host_name = socket.gethostname()
         port = int(self.config.get("port") or DEFAULT_PORT)
         token = str(self.config.get("auth_token") or "")
+        public_url = str(self.config.get("public_url") or "").strip().rstrip("/")
         ips = detect_lan_ips()
         mdns_url = f"http://{host_name}.local:{port}"
         ip_urls = [f"http://{ip}:{port}" for ip in ips]
 
-        primary = ip_urls[0] if ip_urls else mdns_url
-        fallback = mdns_url if ip_urls and host_name else ""
+        if public_url:
+            primary = public_url
+            fallback = ""
+        else:
+            primary = ip_urls[0] if ip_urls else mdns_url
+            fallback = mdns_url if ip_urls and host_name else ""
 
         q_token = urllib.parse.quote(token, safe="")
         pair_url = f"{primary}#token={q_token}"
@@ -1299,6 +1304,7 @@ class AccountSwitcherEngine:
             "hostname": host_name,
             "port": port,
             "token": token,
+            "publicUrl": public_url or None,
             "mdnsUrl": mdns_url,
             "ipUrls": ip_urls,
             "pairUrl": pair_url,
