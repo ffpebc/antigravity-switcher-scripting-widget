@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SERVICE_FILE="${HOME}/.config/systemd/user/ag-switcher.service"
+SERVICE_DIR="${HOME}/.config/systemd/user"
+SERVICE_FILE="${SERVICE_DIR}/ag-switcher.service"
+SOCKET_FILE="${SERVICE_DIR}/ag-switcher.socket"
+RUST_BIN="${HOME}/.local/bin/ag-switcher"
 
-systemctl --user disable --now ag-switcher.service 2>/dev/null || true
-rm -f "${SERVICE_FILE}"
+systemctl --user disable --now ag-switcher.socket ag-switcher.service 2>/dev/null || true
+rm -f "${SOCKET_FILE}" "${SERVICE_FILE}" "${RUST_BIN}"
 systemctl --user daemon-reload
 
-echo "✅ Сервис ag-switcher.service остановлен и удалён из автозагрузки."
-echo "Конфиг в ~/.config/ag-switcher сохранен (удалите вручную при желании)."
+echo "✅ Сервис ag-switcher (socket + service) и бинарник ~/.local/bin/ag-switcher удалены."
+echo "Конфиг в ~/.config/ag-switcher сохранён (удалите вручную при желании)."

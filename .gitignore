@@ -4,3 +4,5 @@ __pycache__/
 *.py[cod]
 *.scripting
 .pytest_cache/
+daemon-rs/target/
+
